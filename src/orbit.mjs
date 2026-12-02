@@ -96,7 +96,7 @@ function print(data, flags) {
   if (data?.revisions) { for (const r of data.revisions) console.log(`V${r.number}\t${r.created_at}\t${r.source}\t${r.id}`); return; }
   if (data?.relations) { for (const r of data.relations) console.log(`${r.relation}\t${r.from_object_id} -> ${r.to_object_id}`); return; }
   if (data?.requests) { for (const r of data.requests) console.log(`${r.id}\t${r.kind}\t${r.status}\t${r.article_id || r.object_id}\t${(r.text || '').slice(0, 80)}`); return; }
-  if (data?.actions) { for (const a of data.actions) console.log(`${a.id}\t${a.status}\t${a.action || a.request_kind}\t${a.object_id}`); return; }
+  if (Array.isArray(data?.actions) && data.actions.length && data.actions[0] && data.actions[0].id && data.actions[0].status) { for (const a of data.actions) console.log(`${a.id}\t${a.status}\t${a.action || a.request_kind}\t${a.object_id}`); return; }
   console.log(typeof data === 'string' ? data : JSON.stringify(data, null, 2));
 }
 
@@ -255,12 +255,12 @@ async function main() {
     if (cmd === 'create') {
       print(await c.post('/objects', { kind: 'orbit.artifact', title: flags.title || rest[0], externalId: flags.id || flags['external-id'], data: {} }), flags); return 0;
     }
-    if (cmd === 'show') { print(await c.get(`/artifacts/${encodeURIComponent(rest[0])}`), flags); return 0; }
-    if (cmd === 'revisions') { print(await c.get(`/artifacts/${encodeURIComponent(rest[0])}/revisions`), flags); return 0; }
+    if (cmd === 'show') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}`), flags); return 0; }
+    if (cmd === 'revisions') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}/revisions`), flags); return 0; }
     if (cmd === 'revise') {
-      const state = await c.get(`/artifacts/${encodeURIComponent(rest[0])}`);
-      print(await c.post(`/artifacts/${encodeURIComponent(rest[0])}/revisions`, {
-        markdown: readBody(flags), source: 'cli', expectedRevisionId: state.currentRevisionId,
+      const id = encodeURIComponent(rest[0]);
+      print(await c.post(`/objects/${id}/revisions`, {
+        content: readBody(flags), source: 'cli',
       }), flags); return 0;
     }
     if (cmd === 'feedback') {
@@ -314,8 +314,11 @@ async function main() {
       const actions = [...repeated(flags, 'actions'), ...repeated(flags, 'options')];
       const type = flags.type || (actions.length || flags.instruction ? 'decision' : 'message');
       if (!['message', 'decision'].includes(type)) fail('inbox send --type must be message or decision', 2);
+      let details;
+      if (flags.details) { try { details = JSON.parse(flags.details); } catch { fail('inbox send --details must be JSON', 2); } }
       print(await c.post('/inbox', {
         type, title: flags.title || (body || '').slice(0, 80) || '(untitled)', body,
+        summary: flags.summary, details,
         choices: actions, instruction: flags.instruction === true ? '' : flags.instruction,
         externalId: flags.id, source: flags.source || 'cli',
       }), flags); return 0;
