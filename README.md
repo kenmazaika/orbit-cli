@@ -9,7 +9,9 @@ built-in agent runtime: agents are attached through adapters (OpenClaw is the fi
 ## Install
 
 ```bash
-npm install -g orbit-cli     # or: npx orbit-cli
+git clone https://github.com/kenmazaika/orbit-cli.git
+cd orbit-cli
+./install.sh          # symlinks orbit into ~/.local/bin
 orbit --help
 ```
 
