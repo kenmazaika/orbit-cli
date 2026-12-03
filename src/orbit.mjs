@@ -177,9 +177,10 @@ function dispatchInput(flags, fileArg) {
     tags: [...new Set(tags)], source_urls: [...new Set(sources)],
     author: flags.author || fm.author || 'Ken',
     published_at: isoDate(flags['published-at'] || fm.published_at || fm.pubDate || fm.date),
-    legacy_path: flags['legacy-path'] !== undefined
-      ? (flags['legacy-path'] === true ? null : flags['legacy-path'])
-      : (path && path !== '-' ? path : null),
+    // A local file path is not a legacy URL. Only an explicit flag sets this.
+    legacy_path: flags['legacy-path'] !== undefined && flags['legacy-path'] !== true
+      ? flags['legacy-path']
+      : null,
     idempotencyKey: flags['idempotency-key'] || null,
     source: flags.source === 'import' ? 'import' : 'cli',
   };
