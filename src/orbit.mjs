@@ -20,8 +20,13 @@ function loadConfig() {
   let cfg = {};
   if (existsSync(CONFIG)) { try { cfg = JSON.parse(readFileSync(CONFIG, 'utf8')); } catch {} }
   const baseUrl = process.env.ORBIT_URL || cfg.baseUrl;
-  const token = process.env.ORBIT_TOKEN || cfg.token;
-  return { baseUrl, token, ...cfg, ...(process.env.ORBIT_URL ? { baseUrl } : {}), ...(process.env.ORBIT_TOKEN ? { token } : {}) };
+  // An environment token still wins (CI, one-off runs), but every command can say which token it
+  // actually used: a stale ORBIT_TOKEN in a shell silently outranks the token `orbit login` just
+  // saved, and a bare 401 then reads as "the saved token is wrong".
+  const envToken = process.env.ORBIT_TOKEN;
+  const token = envToken || cfg.token;
+  const tokenSource = envToken ? 'env ORBIT_TOKEN' : (cfg.token ? 'config' : null);
+  return { baseUrl, token, tokenSource, ...cfg, ...(process.env.ORBIT_URL ? { baseUrl } : {}), ...(process.env.ORBIT_TOKEN ? { token } : {}) };
 }
 
 function saveConfig(cfg) {
@@ -212,16 +217,20 @@ async function main() {
     if (!baseUrl || !token) fail('usage: orbit login --url <base> --token <token>', 2);
     saveConfig({ baseUrl, token });
     console.log(`saved ${CONFIG}`);
+    if (process.env.ORBIT_TOKEN) {
+      console.error('orbit: note — ORBIT_TOKEN is set in this shell and takes precedence over the saved token.\n' +
+        '       Unset it (unset ORBIT_TOKEN) if this shell should use the token you just saved.');
+    }
     return 0;
   }
   if (group === 'config' && cmd === 'show') {
-    console.log(JSON.stringify({ config: CONFIG, baseUrl: cfg.baseUrl, token: cfg.token ? '***' : null }, null, 2));
+    console.log(JSON.stringify({ config: CONFIG, baseUrl: cfg.baseUrl, token: cfg.token ? '***' : null, tokenSource: cfg.tokenSource }, null, 2));
     return 0;
   }
   if (group === 'status') {
     const c = new Client(cfg);
     const me = await c.get('/objects', { query: { limit: 1 } });
-    console.log(JSON.stringify({ ok: true, baseUrl: c.baseUrl, objects: me.objects?.length ?? 0 }, null, 2));
+    console.log(JSON.stringify({ ok: true, baseUrl: c.baseUrl, tokenSource: cfg.tokenSource, objects: me.objects?.length ?? 0 }, null, 2));
     return 0;
   }
 
@@ -392,7 +401,12 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((e) => {
-    if (e.status === 401) fail('unauthorized — check your token (orbit login)', 3);
+    if (e.status === 401) {
+      const src = loadConfig().tokenSource;
+      fail(src === 'env ORBIT_TOKEN'
+        ? 'unauthorized — this command used the token from the ORBIT_TOKEN environment variable, which overrides the token saved by orbit login. Unset it (unset ORBIT_TOKEN) or run orbit login again with the right token.'
+        : 'unauthorized — check your token (orbit login)', 3);
+    }
     fail(e.message || String(e), 1);
   });
 }
