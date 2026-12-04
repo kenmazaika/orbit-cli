@@ -67,3 +67,44 @@ s.listen(8931, '127.0.0.1');`);
     server.kill('SIGKILL');
   }
 });
+
+// A login is a credential write. `--token` with no value parses as boolean true, and the old
+// code saved the literal string "true", exited 0, and left the next command to report
+// "unauthorized — check your token" (Hermes clean-room run, 2026-12-04). Refuse, save nothing.
+test('login refuses a --token with no value and writes no config', () => {
+  const cfg = join(dir(), 'config.json');
+  const r = run(cfg, ['login', '--url', 'https://orbit.example.com', '--token']);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /--token needs a value/);
+  const show = run(cfg, ['config', 'show']);
+  assert.equal(JSON.parse(show.out).tokenSource, null);
+});
+
+test('login accepts a token after trimming surrounding whitespace', () => {
+  const cfg = join(dir(), 'config.json');
+  assert.equal(run(cfg, ['login', '--url', 'https://orbit.example.com', '--token', '  tok  ']).code, 0);
+  assert.equal(JSON.parse(run(cfg, ['config', 'show']).out).tokenSource, 'config');
+});
+
+// Same defect, the blank form: `orbit login --token ""` (or a shell variable that expanded to
+// nothing) was a string, so it passed the old truthiness check and saved an empty token with
+// exit 0. The person then reads "unauthorized — check your token" from the next command, which
+// points at the token that was never there. Whitespace-only is the same mistake.
+test('login refuses a blank --token and writes no config', () => {
+  for (const blank of ['', '   ']) {
+    const cfg = join(dir(), 'config.json');
+    const r = run(cfg, ['login', '--url', 'https://orbit.example.com', '--token', blank]);
+    assert.equal(r.code, 2, `exit code for --token ${JSON.stringify(blank)}`);
+    assert.match(r.err, /--token needs a value|usage: orbit login/);
+    assert.equal(JSON.parse(run(cfg, ['config', 'show']).out).tokenSource, null);
+  }
+});
+
+test('a failed login leaves a previously saved token intact', () => {
+  const cfg = join(dir(), 'config.json');
+  assert.equal(run(cfg, ['login', '--url', 'https://orbit.example.com', '--token', 'good-token']).code, 0);
+  assert.equal(run(cfg, ['login', '--url', 'https://orbit.example.com', '--token', '']).code, 2);
+  const show = JSON.parse(run(cfg, ['config', 'show']).out);
+  assert.equal(show.tokenSource, 'config');
+  assert.equal(show.token, '***');
+});

@@ -214,8 +214,17 @@ async function main() {
   if (group === 'login') {
     const baseUrl = String(flags.url || '').replace(/\/$/, '');
     const token = String(flags.token || '');
-    if (!baseUrl || !token) fail('usage: orbit login --url <base> --token <token>', 2);
-    saveConfig({ baseUrl, token });
+    // `--token` with nothing after it parses as the boolean true, and String(true) is the
+    // truthy token "true" — login then exits 0, saves a token the server will never accept,
+    // and the next command reports "unauthorized", which reads as a wrong key. A login is a
+    // credential write, so a value that is not a non-empty string is refused here, before
+    // anything is saved. (Clean-room Hermes run, 2026-12-04: setup lost ten minutes to this.)
+    if (typeof flags.token !== 'string' && flags.token !== undefined) {
+      fail('orbit login: --token needs a value — the pairing key from the Orbit setup page, e.g.\n' +
+        '  orbit login --url ' + (baseUrl || '<base>') + ' --token "$KEY"', 2);
+    }
+    if (!baseUrl || !token.trim()) fail('usage: orbit login --url <base> --token <token>', 2);
+    saveConfig({ baseUrl, token: token.trim() });
     console.log(`saved ${CONFIG}`);
     if (process.env.ORBIT_TOKEN) {
       console.error('orbit: note — ORBIT_TOKEN is set in this shell and takes precedence over the saved token.\n' +
