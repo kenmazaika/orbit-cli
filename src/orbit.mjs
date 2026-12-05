@@ -120,6 +120,24 @@ function repeated(flags, key) {
   return raw.flatMap((v) => String(v).split(',')).map((v) => v.trim()).filter(Boolean);
 }
 
+// The bridge runs a Work turn with ORBIT_WORK_SESSION set. Forwarding it makes
+// artifact identity a property of the request rather than something the model has
+// to remember: the API can then bind the write to the session's source artifact
+// (and require an explicit `--intent separate` for a genuinely new deliverable).
+function workSessionId(flags = {}) {
+  const explicit = flags['work-session'] ?? flags['work-session-id'];
+  const value = explicit === undefined ? process.env.ORBIT_WORK_SESSION : explicit;
+  return value === undefined || value === null || value === true ? '' : String(value).trim();
+}
+
+function artifactWriteFields(flags = {}) {
+  const out = {};
+  const ws = workSessionId(flags);
+  if (ws) out.work_session_id = ws;
+  if (typeof flags.intent === 'string' && flags.intent.trim()) out.intent = flags.intent.trim();
+  return out;
+}
+
 function unquote(value) {
   const text = String(value || '').trim();
   if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
@@ -247,8 +265,8 @@ async function main() {
 
   if (group === 'object') {
     if (cmd === 'create') {
-      const body = { kind: flags.kind, title: flags.title, externalId: flags['external-id'], data: flags.data ? JSON.parse(flags.data) : undefined };
-      if (!body.kind || !body.title) fail('usage: orbit object create --kind <kind> --title <t> [--external-id <id>] [--data json]', 2);
+      const body = { kind: flags.kind, title: flags.title, externalId: flags['external-id'], data: flags.data ? JSON.parse(flags.data) : undefined, ...artifactWriteFields(flags) };
+      if (!body.kind || !body.title) fail('usage: orbit object create --kind <kind> --title <t> [--external-id <id>] [--data json] [--intent separate]', 2);
       print(await c.post('/objects', body), flags); return 0;
     }
     if (cmd === 'get') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}`), flags); return 0; }
@@ -258,7 +276,7 @@ async function main() {
       print(await c.patch(`/objects/${encodeURIComponent(rest[0])}`, body), flags); return 0;
     }
     if (cmd === 'revisions') {
-      if (flags.create) print(await c.post(`/objects/${encodeURIComponent(rest[0])}/revisions`, { content: readBody(flags), source: flags.source }), flags);
+      if (flags.create) print(await c.post(`/objects/${encodeURIComponent(rest[0])}/revisions`, { content: readBody(flags), source: flags.source, ...artifactWriteFields(flags) }), flags);
       else print(await c.get(`/objects/${encodeURIComponent(rest[0])}/revisions`), flags);
       return 0;
     }
@@ -272,14 +290,14 @@ async function main() {
 
   if (group === 'artifact') {
     if (cmd === 'create') {
-      print(await c.post('/objects', { kind: 'orbit.artifact', title: flags.title || rest[0], externalId: flags.id || flags['external-id'], data: {} }), flags); return 0;
+      print(await c.post('/objects', { kind: 'orbit.artifact', title: flags.title || rest[0], externalId: flags.id || flags['external-id'], data: {}, ...artifactWriteFields(flags) }), flags); return 0;
     }
     if (cmd === 'show') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}`), flags); return 0; }
     if (cmd === 'revisions') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}/revisions`), flags); return 0; }
     if (cmd === 'revise') {
       const id = encodeURIComponent(rest[0]);
       print(await c.post(`/objects/${id}/revisions`, {
-        content: readBody(flags), source: 'cli',
+        content: readBody(flags), source: 'cli', ...artifactWriteFields(flags),
       }), flags); return 0;
     }
     if (cmd === 'feedback') {
