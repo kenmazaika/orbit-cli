@@ -109,10 +109,60 @@ function fmtRow(o) {
   return [o.id, o.kind, o.status, o.title].filter(Boolean).join('\t');
 }
 
-function readBody(flags) {
-  if (flags.file) return readFileSync(flags.file, 'utf8');
-  if (flags.stdin) return readFileSync(0, 'utf8');
-  return flags.text || flags.content || '';
+function contentSources(flags) {
+  const chosen = [];
+  if (flags.file !== undefined) chosen.push('--file');
+  if (flags.stdin) chosen.push('--stdin');
+  if (flags.text !== undefined) chosen.push('--text');
+  if (flags.content !== undefined) chosen.push('--content');
+  return chosen;
+}
+
+/**
+ * Read a content body from exactly one named source.
+ *
+ * The old reader returned '' when nothing was supplied, and a bare `--file` became
+ * boolean `true` (a readFileSync TypeError). Both are silent: an empty revision or a
+ * crash reads as a transport failure, not as "you forgot the document". Every source
+ * is validated, every failure names the source, and nothing is returned unless the
+ * body is non-empty. There is no minimum length — one line is a valid revision.
+ */
+function readContent(flags, { what = 'content', required = true } = {}) {
+  const sources = contentSources(flags);
+  if (sources.length > 1) fail(`${what}: choose one source, not ${sources.join(' + ')}`, 2);
+  if (sources.includes('--file')) {
+    if (typeof flags.file !== 'string' || !flags.file.trim()) fail(`${what}: --file needs a path`, 2);
+    const path = flags.file.trim();
+    let text;
+    try { text = path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8'); }
+    catch (e) { fail(`${what}: cannot read ${path} (${e.code || e.message})`, 2); }
+    if (!text.trim()) fail(`${what}: ${path} is empty`, 2);
+    return text;
+  }
+  if (sources.includes('--stdin')) {
+    const text = readFileSync(0, 'utf8');
+    if (!text.trim()) fail(`${what}: stdin is empty`, 2);
+    return text;
+  }
+  if (flags.text !== undefined) {
+    const text = String(flags.text === true ? '' : flags.text);
+    if (!text.trim()) fail(`${what}: --text needs a value`, 2);
+    return text;
+  }
+  if (flags.content !== undefined) {
+    const text = String(flags.content === true ? '' : flags.content);
+    if (!text.trim()) fail(`${what}: --content needs a value`, 2);
+    return text;
+  }
+  if (required) fail(`${what}: no content source (use --file <path>, --stdin, --text <text>, or --content <text>)`, 2);
+  return '';
+}
+
+function expectedRevision(flags) {
+  const value = flags['expected-revision'];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim()) fail('--expected-revision needs a revision id', 2);
+  return value.trim();
 }
 
 function repeated(flags, key) {
@@ -184,11 +234,16 @@ function isoDate(value) {
 }
 
 function dispatchInput(flags, fileArg) {
-  const path = flags.file || fileArg;
+  if (flags.file !== undefined && (typeof flags.file !== 'string' || !flags.file.trim())) {
+    fail('dispatch: --file needs a path', 2);
+  }
+  const path = (typeof flags.file === 'string' ? flags.file.trim() : '') || fileArg;
   let content;
   if (flags.stdin || path === '-') content = readFileSync(0, 'utf8');
-  else if (path) content = readFileSync(path, 'utf8');
-  else content = flags.text || flags.content || '';
+  else if (path) {
+    try { content = readFileSync(path, 'utf8'); }
+    catch (e) { fail(`dispatch: cannot read ${path} (${e.code || e.message})`, 2); }
+  } else content = flags.text === true || flags.content === true ? '' : String(flags.text || flags.content || '');
   const fm = parseFrontmatter(content);
   const title = flags.title || fm.title;
   const slug = flags.slug || fm.slug || (path && path !== '-' ? basename(path).replace(/\.(md|markdown)$/i, '') : slugify(title));
@@ -276,7 +331,7 @@ async function main() {
       print(await c.patch(`/objects/${encodeURIComponent(rest[0])}`, body), flags); return 0;
     }
     if (cmd === 'revisions') {
-      if (flags.create) print(await c.post(`/objects/${encodeURIComponent(rest[0])}/revisions`, { content: readBody(flags), source: flags.source, ...artifactWriteFields(flags) }), flags);
+      if (flags.create) print(await c.post(`/objects/${encodeURIComponent(rest[0])}/revisions`, { content: readContent(flags, { what: 'revision' }), source: flags.source, ...artifactWriteFields(flags) }), flags);
       else print(await c.get(`/objects/${encodeURIComponent(rest[0])}/revisions`), flags);
       return 0;
     }
@@ -296,13 +351,15 @@ async function main() {
     if (cmd === 'revisions') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}/revisions`), flags); return 0; }
     if (cmd === 'revise') {
       const id = encodeURIComponent(rest[0]);
+      const expected = expectedRevision(flags);
       print(await c.post(`/objects/${id}/revisions`, {
-        content: readBody(flags), source: 'cli', ...artifactWriteFields(flags),
+        content: readContent(flags, { what: 'artifact revision' }), source: 'cli', ...artifactWriteFields(flags),
+        ...(expected !== undefined ? { expectedRevisionId: expected } : {}),
       }), flags); return 0;
     }
     if (cmd === 'feedback') {
       print(await c.post(`/artifacts/${encodeURIComponent(rest[0])}/feedback`, {
-        text: flags.text || readBody(flags), idempotencyKey: flags['idempotency-key'] || `cli-${Date.now()}`,
+        text: readContent(flags, { what: 'feedback' }), idempotencyKey: flags['idempotency-key'] || `cli-${Date.now()}`,
       }), flags); return 0;
     }
     fail(`unknown artifact command: ${cmd}`, 2);
@@ -347,7 +404,7 @@ async function main() {
 
   if (group === 'inbox') {
     if (cmd === 'send') {
-      const body = flags.text || readBody(flags);
+      const body = readContent(flags, { what: 'inbox message', required: false });
       const actions = [...repeated(flags, 'actions'), ...repeated(flags, 'options')];
       const type = flags.type || (actions.length || flags.instruction ? 'decision' : 'message');
       if (!['message', 'decision'].includes(type)) fail('inbox send --type must be message or decision', 2);
@@ -365,16 +422,20 @@ async function main() {
     if (cmd === 'respond') {
       const body = {};
       if (flags.actions !== undefined) body.choices = repeated(flags, 'actions');
-      if (flags.instruction !== undefined || flags.text !== undefined || flags.file || flags.stdin) {
-        body.instruction = flags.instruction === true ? '' : flags.instruction || flags.text || readBody(flags);
+      if (flags.instruction !== undefined || contentSources(flags).length) {
+        body.instruction = typeof flags.instruction === 'string'
+          ? flags.instruction
+          : flags.instruction === true ? '' : readContent(flags, { what: 'instruction', required: false });
       }
       print(await c.patch(`/inbox/${encodeURIComponent(rest[0])}/selections`, body), flags); return 0;
     }
     if (cmd === 'submit') {
       const body = { idempotencyKey: flags['idempotency-key'] || `cli-${Date.now()}` };
       if (flags.actions !== undefined) body.choices = repeated(flags, 'actions');
-      if (flags.instruction !== undefined || flags.text !== undefined || flags.file || flags.stdin) {
-        body.instruction = flags.instruction === true ? '' : flags.instruction || flags.text || readBody(flags);
+      if (flags.instruction !== undefined || contentSources(flags).length) {
+        body.instruction = typeof flags.instruction === 'string'
+          ? flags.instruction
+          : flags.instruction === true ? '' : readContent(flags, { what: 'instruction', required: false });
       }
       print(await c.post(`/inbox/${encodeURIComponent(rest[0])}/submit`, body), flags); return 0;
     }
@@ -433,6 +494,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       fail(src === 'env ORBIT_TOKEN'
         ? 'unauthorized — this command used the token from the ORBIT_TOKEN environment variable, which overrides the token saved by orbit login. Unset it (unset ORBIT_TOKEN) or run orbit login again with the right token.'
         : 'unauthorized — check your token (orbit login)', 3);
+    }
+    if (e.code === 'conflict') {
+      const current = e.data?.currentRevisionId;
+      fail(`the artifact changed before this revision was written${current ? ` (current revision ${current})` : ''}; re-read it and retry — the current revision was left intact`, 1);
+    }
+    if (e.code === 'empty_content') {
+      fail('the revision body is empty; the current revision is unchanged', 1);
+    }
+    if (e.code === 'artifact_identity_conflict') {
+      fail('this Work session already owns a different artifact; use --intent separate to create a new deliverable', 1);
     }
     fail(e.message || String(e), 1);
   });
