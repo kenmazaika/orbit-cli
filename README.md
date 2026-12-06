@@ -67,6 +67,19 @@ orbit actions progress <id> --message "Revising"
 orbit actions complete <id> [--revision <revId>]
 orbit actions fail <id> --error "reason"
 
+# Evaluation import and export (blind grading happens in the product UI)
+orbit eval status
+orbit eval batch create --client-batch-id rsi-v2 --experiment-id exp_rsi_v2 --name "RSI v2 replay"
+orbit eval item add <batch-id> --client-item-id case/1 --revision <revision-id> --group g1 --variant candidate
+orbit eval item add <batch-id> --client-item-id fixture/1 --text "planted text" --origin planted-degradation
+orbit eval pair add <batch-id> --client-pair-id pair/1 --a <item-id-a> --b <item-id-b> --group g1
+orbit eval resume <batch-id>
+orbit eval splits <batch-id> --strategy explicit --assign g1=train --assign g2=holdout
+orbit eval pending --batch <batch-id>
+orbit eval completed --batch <batch-id>
+orbit eval export --batch <batch-id> --split train --format jsonl --out labels.jsonl
+orbit eval export --batch <batch-id> --split holdout --justification "Pre-registered check"
+
 # Live-ish helpers (polling)
 orbit watch [--object <id>] [--interval 2]
 orbit bridge status
@@ -74,6 +87,29 @@ orbit bridge run --script ./my-adapter.mjs
 ```
 
 Global flags: `--json`, `--file`, `--stdin`, `--text`. Exit codes: `0` ok, `1` error, `2` usage, `3` auth.
+
+## Evaluation
+
+Evaluation is a small, feature-gated surface (`orbit.evaluation/v1`) for importing examples and
+retrieving completed human judgments. It reuses ordinary object storage and workspace scoping; it is not a
+separate database and it never appears in the normal inbox, feed, unread counts, or workflow context.
+
+Ingestion needs an `evaluation:ingest` token. Grading, completion reads and export need a signed-in human
+session — the CLI sends whichever credential it is configured with, and the server enforces the rest. A token
+can never read another workspace's evaluation data.
+
+- `orbit eval item add` requires exactly one output source: `--revision`, `--object`, or free text.
+  Free text must declare `--origin synthetic-fixture` or `--origin planted-degradation`; invented text can
+  never be imported as organic evidence.
+- `orbit eval batch create` and `item add` are idempotent on `client_batch_id` / `client_item_id`, so an
+  interrupted import resumes by re-running the same manifest. `orbit eval resume` lists what is already stored.
+- Grading itself is deliberately not a CLI concern: blind presentation, stable randomization, save-and-return
+  and the two grading vocabularies live in the product. The CLI exposes `pending`/`completed` reads and label
+  submission for automation and tests, never the secret A/B mapping.
+- `orbit eval export` refuses to mix splits (`--split` is required once a batch has more than one), refuses a
+  holdout export without `--justification`, and (by default) excludes synthetic fixtures, ineligible items and
+  unknowns from a `human-preference` export. Use `--dataset diagnostic` to inspect those records.
+  `--include-behavioral` adds behavioral observations as a separate `record_kind`, never as labels.
 
 ## Agent bridge
 

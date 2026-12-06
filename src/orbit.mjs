@@ -42,7 +42,7 @@ class Client {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.token = token;
   }
-  async req(method, path, { body, query } = {}) {
+  async req(method, path, { body, query, raw } = {}) {
     const url = new URL(this.baseUrl + '/api/v1' + path);
     for (const [k, v] of Object.entries(query || {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     const res = await fetch(url, {
@@ -51,6 +51,15 @@ class Client {
       body: body ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
+    if (raw) {
+      if (!res.ok) {
+        let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+        const err = new Error(`${method} ${path} → ${res.status} ${data.error || ''}`.trim());
+        err.status = res.status; err.code = data.error; err.data = data;
+        throw err;
+      }
+      return text;
+    }
     let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
     if (!res.ok) {
       const err = new Error(`${method} ${path} → ${res.status} ${data.error || ''}`.trim());
@@ -62,6 +71,7 @@ class Client {
   get(p, o) { return this.req('GET', p, o); }
   post(p, body, o) { return this.req('POST', p, { ...o, body }); }
   patch(p, body, o) { return this.req('PATCH', p, { ...o, body }); }
+  raw(p, o) { return this.req('GET', p, { ...o, raw: true }); }
 }
 
 function parse(argv) {
@@ -105,6 +115,7 @@ function printHelp() {
     '  orbit article ...  (compatibility alias for dispatch)\n' +
     '  orbit inbox send|list|show|respond|close|submit\n' +
     '  orbit actions pending|claim|progress|complete|fail\n' +
+    '  orbit eval status|batch|item|pair|resume|splits|pending|completed|label|export\n' +
     '  orbit watch [--object <id>] [--interval 2]\n' +
     '  orbit bridge run|status\n\nFlags: --json  --file  --stdin  --text');
 }
@@ -572,6 +583,179 @@ async function main() {
       body = { worker: textFlag(flags, 'worker', 'actions claim') || 'orbit-cli' };
     }
     print(await c.post(`/agent/actions/${encodeURIComponent(id)}/${act}`, body), flags); return 0;
+  }
+
+  if (group === 'eval' || group === 'evaluation') {
+    // Evaluation (EV-1). Ingestion needs an `evaluation:ingest` token; grading,
+    // completion and export need a human session. The CLI never invents either:
+    // the server derives authorization from the credential it is given.
+    const usage = 'usage: orbit eval status|batch create|batch show|item add|pair add|resume|splits|pending|completed|label|export';
+    if (!cmd) fail(usage, 2);
+
+    if (cmd === 'status') { print(await c.get('/evaluation/status'), flags); return 0; }
+
+    if (cmd === 'batch') {
+      const sub = rest[0];
+      if (sub === 'create') {
+        const help = 'usage: orbit eval batch create --client-batch-id <id> [--experiment-id <id>] [--name <n>] [--origin <origin>] [--split-strategy explicit] [--holdout-locked] [--no-blind]';
+        const clientBatchId = requiredFlag(flags, 'client-batch-id', help);
+        const holdout = flags['holdout-locked'] === true || flags['holdout-locked'] === 'true';
+        print(await c.post('/evaluation/batches', {
+          clientBatchId,
+          experimentId: textFlag(flags, 'experiment-id', 'eval batch create'),
+          name: textFlag(flags, 'name', 'eval batch create'),
+          origin: textFlag(flags, 'origin', 'eval batch create'),
+          splitStrategy: textFlag(flags, 'split-strategy', 'eval batch create'),
+          holdoutLocked: holdout,
+          blind: !flags['no-blind'],
+        }), flags); return 0;
+      }
+      if (sub === 'show') {
+        const id = requiredId(rest[1], 'usage: orbit eval batch show <batch-id>');
+        print(await c.get(`/evaluation/batches/${encodeURIComponent(id)}`), flags); return 0;
+      }
+      fail(`unknown eval batch command: ${sub || ''}`, 2);
+    }
+
+    if (cmd === 'item' && rest[0] === 'add') {
+      const help = 'usage: orbit eval item add <batch-id> --client-item-id <id> (--revision <revision-id> | --object <object-id> | --text <t>|--file <path>|--stdin) [--group <g>] [--variant <v>] [--origin synthetic-fixture|planted-degradation] [--execution <id>] [--order-token <t>]';
+      const batchId = requiredId(rest[1], help);
+      const clientItemId = requiredFlag(flags, 'client-item-id', help);
+      const revision = textFlag(flags, 'revision', 'eval item add');
+      const object = textFlag(flags, 'object', 'eval item add');
+      const hasText = contentSources(flags).length > 0;
+      const chosen = [revision, object].filter(Boolean).length + (hasText ? 1 : 0);
+      if (chosen !== 1) fail(help, 2);
+      const body = {
+        clientItemId,
+        groupId: textFlag(flags, 'group', 'eval item add'),
+        variantId: textFlag(flags, 'variant', 'eval item add'),
+        executionId: textFlag(flags, 'execution', 'eval item add'),
+        orderToken: textFlag(flags, 'order-token', 'eval item add'),
+      };
+      if (revision) body.outputRevisionId = revision;
+      else if (object) body.outputObjectId = object;
+      else {
+        // The server refuses unmarked text: invented text must declare itself a
+        // fixture so it can never become human-preference evidence.
+        const origin = textFlag(flags, 'origin', 'eval item add');
+        if (!['synthetic-fixture', 'planted-degradation'].includes(origin)) {
+          fail('eval item add: --text/--file/--stdin needs --origin synthetic-fixture or --origin planted-degradation', 2);
+        }
+        body.outputText = readContent(flags, { what: 'evaluation output' });
+        body.datasetClassification = { origin };
+      }
+      print(await c.post(`/evaluation/batches/${encodeURIComponent(batchId)}/items`, body), flags); return 0;
+    }
+
+    if (cmd === 'pair' && rest[0] === 'add') {
+      const help = 'usage: orbit eval pair add <batch-id> --client-pair-id <id> --a <item-id> --b <item-id> [--group <g>] [--order-seed <s>]';
+      const batchId = requiredId(rest[1], help);
+      const clientPairId = requiredFlag(flags, 'client-pair-id', help);
+      const itemA = requiredFlag(flags, 'a', help);
+      const itemB = requiredFlag(flags, 'b', help);
+      print(await c.post(`/evaluation/batches/${encodeURIComponent(batchId)}/pairs`, {
+        clientPairId, itemAId: itemA, itemBId: itemB,
+        groupId: textFlag(flags, 'group', 'eval pair add'),
+        orderSeed: textFlag(flags, 'order-seed', 'eval pair add'),
+      }), flags); return 0;
+    }
+
+    if (cmd === 'resume') {
+      const id = requiredId(rest[0], 'usage: orbit eval resume <batch-id>');
+      print(await c.get(`/evaluation/batches/${encodeURIComponent(id)}/resume`), flags); return 0;
+    }
+
+    if (cmd === 'splits') {
+      const help = 'usage: orbit eval splits <batch-id> --strategy explicit --assign <group>=<split> [--assign ...] | --file manifest.json';
+      const id = requiredId(rest[0], help);
+      let input = { strategy: textFlag(flags, 'strategy', 'eval splits') || 'explicit' };
+      if (flags.file !== undefined) {
+        const text = readContent(flags, { what: 'split manifest' });
+        try { input = { ...input, ...JSON.parse(text) }; }
+        catch { fail('eval splits: --file must contain JSON', 2); }
+      }
+      const assignments = {};
+      for (const entry of repeated(flags, 'assign')) {
+        const at = entry.indexOf('=');
+        if (at < 1 || at === entry.length - 1) fail(`eval splits: --assign must be group=split, got "${entry}"`, 2);
+        assignments[entry.slice(0, at).trim()] = entry.slice(at + 1).trim();
+      }
+      if (Object.keys(assignments).length) input.assignments = { ...(input.assignments || {}), ...assignments };
+      const defaultSplit = textFlag(flags, 'default-split', 'eval splits');
+      if (defaultSplit) input.default_split = defaultSplit;
+      print(await c.post(`/evaluation/batches/${encodeURIComponent(id)}/splits`, input), flags); return 0;
+    }
+
+    if (cmd === 'pending' || cmd === 'completed') {
+      const batchId = textFlag(flags, 'batch', `eval ${cmd}`);
+      if (!batchId) fail(`usage: orbit eval ${cmd} --batch <batch-id> [--limit N] [--cursor c]`, 2);
+      print(await c.get(`/evaluation/${cmd}`, { query: {
+        batch_id: batchId, limit: textFlag(flags, 'limit', `eval ${cmd}`), cursor: textFlag(flags, 'cursor', `eval ${cmd}`),
+      } }), flags); return 0;
+    }
+
+    if (cmd === 'label') {
+      const target = rest[0];
+      const id = requiredId(rest[1], 'usage: orbit eval label item|pair <id> --label <value>');
+      const tags = repeatedFlag(flags, 'tag', 'eval label');
+      if (target === 'item') {
+        const value = requiredFlag(flags, 'label', 'eval label item');
+        if (!['useful', 'not_useful', 'unsure', 'skip', 'skipped'].includes(value)) {
+          fail('eval label item: --label must be useful, not_useful, unsure or skip', 2);
+        }
+        print(await c.post(`/evaluation/items/${encodeURIComponent(id)}/labels`, {
+          label: value, tags: tags.length ? tags : undefined,
+          comment: textFlag(flags, 'comment', 'eval label item'),
+          idempotencyKey: textFlag(flags, 'idempotency-key', 'eval label item'),
+        }), flags); return 0;
+      }
+      if (target === 'pair') {
+        // The grading surface only knows position. Prefer A/B are positions, not
+        // identities; the server keeps the secret mapping.
+        const choice = requiredFlag(flags, 'choice', 'eval label pair');
+        const map = { left: 'prefer_left', a: 'prefer_left', right: 'prefer_right', b: 'prefer_right',
+          equal: 'equal', neither: 'neither', unsure: 'unsure', skip: 'skip', skipped: 'skipped' };
+        const label = map[String(choice).toLowerCase()];
+        if (!label) fail('eval label pair: --choice must be left, right, equal, neither, unsure or skip', 2);
+        print(await c.post(`/evaluation/pairs/${encodeURIComponent(id)}/labels`, {
+          label, tags: tags.length ? tags : undefined,
+          comment: textFlag(flags, 'comment', 'eval label pair'),
+          idempotencyKey: textFlag(flags, 'idempotency-key', 'eval label pair'),
+        }), flags); return 0;
+      }
+      fail('usage: orbit eval label item|pair <id> ...', 2);
+    }
+
+    if (cmd === 'export') {
+      const help = 'usage: orbit eval export --batch <batch-id> [--split <split>] [--format json|jsonl|csv] [--dataset human-preference|diagnostic] [--justification <text>] [--include-behavioral] [--limit N] [--out <path>]';
+      const batchId = textFlag(flags, 'batch', 'eval export');
+      if (!batchId) fail(help, 2);
+      const format = String(flags.format === true ? '' : flags.format || 'json').toLowerCase();
+      if (!['json', 'jsonl', 'ndjson', 'csv'].includes(format)) fail('eval export: --format must be json, jsonl or csv', 2);
+      if (flags.out !== undefined && (typeof flags.out !== 'string' || !flags.out.trim())) fail('eval export: --out needs a path', 2);
+      const dataset = textFlag(flags, 'dataset', 'eval export');
+      if (dataset && !['human-preference', 'diagnostic'].includes(dataset)) {
+        fail('eval export: --dataset must be human-preference or diagnostic', 2);
+      }
+      const query = {
+        batch_id: batchId, split: textFlag(flags, 'split', 'eval export'),
+        dataset: dataset || undefined, justification: textFlag(flags, 'justification', 'eval export'),
+        include_behavioral: flags['include-behavioral'] ? 1 : undefined,
+        limit: textFlag(flags, 'limit', 'eval export'),
+      };
+      if (format === 'json') {
+        const data = await c.get('/evaluation/export', { query });
+        if (flags.out) { writeFileSync(flags.out.trim(), JSON.stringify(data, null, 2) + '\n'); console.error(`wrote ${flags.out.trim()}`); return 0; }
+        print(data, flags); return 0;
+      }
+      const text = await c.raw('/evaluation/export', { query: { ...query, format } });
+      if (flags.out) { writeFileSync(flags.out.trim(), text); console.error(`wrote ${flags.out.trim()}`); }
+      else process.stdout.write(text);
+      return 0;
+    }
+
+    fail(usage, 2);
   }
 
   if (group === 'watch') {
