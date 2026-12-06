@@ -65,21 +65,82 @@ class Client {
 }
 
 function parse(argv) {
-  const out = { _: [], flags: {} };
+  const out = { _: [], flags: {}, unknown: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    // `-h` is the short help form. It used to fall through to the positional list, so
+    // `orbit artifact create -h` created an artifact titled "-h". Detect it before any
+    // command can treat it as an argument. A bare `-` is the stdin marker, not a flag.
+    if (a === '-h' || a === '--help') { out.flags.help = true; continue; }
+    if (a === '-') { out._.push(a); continue; }
     if (a.startsWith('--')) {
       const [k, inline] = a.slice(2).split('=');
       let value;
       if (inline !== undefined) value = inline;
-      else if (argv[i + 1] && !argv[i + 1].startsWith('--')) value = argv[++i];
+      // Help is never a flag's value. `--text -h` must show help, and `--create -h`
+      // must not look like `--create` consumed a value. Other dash-prefixed values stay
+      // legal (`--text "- first bullet"`), and a literal "-h" body is still available as
+      // `--text=-h`.
+      else if (argv[i + 1] === '-h') value = true;
+      else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) value = argv[++i];
       else value = true;
       if (out.flags[k] === undefined) out.flags[k] = value;
       else if (Array.isArray(out.flags[k])) out.flags[k].push(value);
       else out.flags[k] = [out.flags[k], value];
+    } else if (a.startsWith('-') && a.length > 1) {
+      // Any other short option is unknown. Keeping it positional let `orbit artifact
+      // create -x` create a "-x"-titled artifact instead of reporting the typo.
+      out.unknown.push(a);
     } else out._.push(a);
   }
   return out;
+}
+
+function printHelp() {
+  console.log(`orbit ${VERSION}\n\n` +
+    '  orbit login --url <base> --token <token>\n  orbit status | config show\n' +
+    '  orbit object create|get|list|update|revisions|relations\n' +
+    '  orbit artifact create|show|revisions|revise|feedback\n' +
+    '  orbit dispatch publish <file>|list|show|revise|archive\n' +
+    '  orbit article ...  (compatibility alias for dispatch)\n' +
+    '  orbit inbox send|list|show|respond|close|submit\n' +
+    '  orbit actions pending|claim|progress|complete|fail\n' +
+    '  orbit watch [--object <id>] [--interval 2]\n' +
+    '  orbit bridge run|status\n\nFlags: --json  --file  --stdin  --text');
+}
+
+// Positional ids and value flags are validated before any body is built or any request is
+// made. A missing id previously became the literal path segment "undefined" (`POST
+// /objects/undefined/revisions`), which is a write, not a usage error.
+function requiredId(value, usage) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!id) fail(usage, 2);
+  return id;
+}
+
+function textFlag(flags, key, what) {
+  const value = flags[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim()) fail(`${what}: --${key} needs a value`, 2);
+  return value.trim();
+}
+
+function optionalJson(value, flag) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim()) fail(`--${flag} needs JSON`, 2);
+  try { return JSON.parse(value); }
+  catch { fail(`--${flag} must be valid JSON`, 2); }
+}
+
+function requiredFlag(flags, key, what) {
+  const value = textFlag(flags, key, what);
+  if (!value) fail(`--${key} needs a value`, 2);
+  return value;
+}
+
+function repeatedFlag(flags, key, what) {
+  if (flags[key] === true) fail(`${what}: --${key} needs a value`, 2);
+  return repeated(flags, key);
 }
 
 function print(data, flags) {
@@ -265,24 +326,17 @@ function dispatchInput(flags, fileArg) {
 }
 
 async function main() {
-  const { _, flags } = parse(process.argv.slice(2));
+  const { _, flags, unknown } = parse(process.argv.slice(2));
+  // Help is resolved before config loading, client construction, payload building, or any
+  // network call. `--help`/`-h` anywhere in the invocation is a pure read.
+  if (flags.help) { printHelp(); return 0; }
+  if (unknown.length) fail(`unknown option ${unknown[0]} (see: orbit --help)`, 2);
   const [rawGroup, cmd, ...rest] = _;
   const group = rawGroup === 'article' ? 'dispatch' : rawGroup;
-  const cfg = loadConfig();
 
-  if (!group || group === 'help' || flags.help) {
-    console.log(`orbit ${VERSION}\n\n` +
-      '  orbit login --url <base> --token <token>\n  orbit status | config show\n' +
-      '  orbit object create|get|list|update|revisions|relations\n' +
-      '  orbit artifact create|show|revisions|revise|feedback\n' +
-      '  orbit dispatch publish <file>|list|show|revise|archive\n' +
-      '  orbit article ...  (compatibility alias for dispatch)\n' +
-      '  orbit inbox send|list|show|respond|close|submit\n' +
-      '  orbit actions pending|claim|progress|complete|fail\n' +
-      '  orbit watch [--object <id>] [--interval 2]\n' +
-      '  orbit bridge run|status\n\nFlags: --json  --file  --stdin  --text');
-    return 0;
-  }
+  if (!group || group === 'help') { printHelp(); return 0; }
+
+  const cfg = loadConfig();
 
   if (group === 'login') {
     const baseUrl = String(flags.url || '').replace(/\/$/, '');
@@ -320,24 +374,43 @@ async function main() {
 
   if (group === 'object') {
     if (cmd === 'create') {
-      const body = { kind: flags.kind, title: flags.title, externalId: flags['external-id'], data: flags.data ? JSON.parse(flags.data) : undefined, ...artifactWriteFields(flags) };
-      if (!body.kind || !body.title) fail('usage: orbit object create --kind <kind> --title <t> [--external-id <id>] [--data json] [--intent separate]', 2);
+      const usage = 'usage: orbit object create --kind <kind> --title <t> [--external-id <id>] [--data json] [--intent separate]';
+      if (typeof flags.kind !== 'string' || !flags.kind.trim()) fail(usage, 2);
+      if (typeof flags.title !== 'string' || !flags.title.trim()) fail(usage, 2);
+      const body = {
+        kind: flags.kind.trim(), title: flags.title.trim(),
+        externalId: textFlag(flags, 'external-id', 'object create'),
+        data: optionalJson(flags.data, 'data'), ...artifactWriteFields(flags),
+      };
       print(await c.post('/objects', body), flags); return 0;
     }
     if (cmd === 'get') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}`), flags); return 0; }
     if (cmd === 'list') { print(await c.get('/objects', { query: { kind: flags.kind, status: flags.status, limit: flags.limit, offset: flags.offset } }), flags); return 0; }
     if (cmd === 'update') {
-      const body = { title: flags.title, status: flags.status, data: flags.data ? JSON.parse(flags.data) : undefined };
-      print(await c.patch(`/objects/${encodeURIComponent(rest[0])}`, body), flags); return 0;
+      const usage = 'usage: orbit object update <id> [--title <t>] [--status <s>] [--data json]';
+      const id = requiredId(rest[0], usage);
+      if (flags.title === undefined && flags.status === undefined && flags.data === undefined) fail(usage, 2);
+      const body = {
+        title: textFlag(flags, 'title', 'object update'),
+        status: textFlag(flags, 'status', 'object update'),
+        data: optionalJson(flags.data, 'data'),
+      };
+      print(await c.patch(`/objects/${encodeURIComponent(id)}`, body), flags); return 0;
     }
     if (cmd === 'revisions') {
-      if (flags.create) print(await c.post(`/objects/${encodeURIComponent(rest[0])}/revisions`, { content: readContent(flags, { what: 'revision' }), source: flags.source, ...artifactWriteFields(flags) }), flags);
-      else print(await c.get(`/objects/${encodeURIComponent(rest[0])}/revisions`), flags);
+      const id = requiredId(rest[0], 'usage: orbit object revisions <id> [--create --text <text>]');
+      if (flags.create) print(await c.post(`/objects/${encodeURIComponent(id)}/revisions`, { content: readContent(flags, { what: 'revision' }), source: textFlag(flags, 'source', 'object revisions'), ...artifactWriteFields(flags) }), flags);
+      else print(await c.get(`/objects/${encodeURIComponent(id)}/revisions`), flags);
       return 0;
     }
     if (cmd === 'relations') {
-      if (flags.add) print(await c.post(`/objects/${encodeURIComponent(rest[0])}/relations`, { toObjectId: flags.to, relation: flags.relation }), flags);
-      else print(await c.get(`/objects/${encodeURIComponent(rest[0])}/relations`), flags);
+      const usage = 'usage: orbit object relations <id> [--add --to <object-id> --relation <kind>]';
+      const id = requiredId(rest[0], usage);
+      if (flags.add) {
+        const to = requiredFlag(flags, 'to', 'object relations --add');
+        const relation = requiredFlag(flags, 'relation', 'object relations --add');
+        print(await c.post(`/objects/${encodeURIComponent(id)}/relations`, { toObjectId: to, relation }), flags);
+      } else print(await c.get(`/objects/${encodeURIComponent(id)}/relations`), flags);
       return 0;
     }
     fail(`unknown object command: ${cmd}`, 2);
@@ -345,21 +418,39 @@ async function main() {
 
   if (group === 'artifact') {
     if (cmd === 'create') {
-      print(await c.post('/objects', { kind: 'orbit.artifact', title: flags.title || rest[0], externalId: flags.id || flags['external-id'], data: {}, ...artifactWriteFields(flags) }), flags); return 0;
+      const usage = 'usage: orbit artifact create <title> [--title <t>] [--id <id>] [--intent separate]';
+      const title = flags.title !== undefined ? flags.title : rest[0];
+      if (title === true) fail('--title needs a value', 2);
+      if (typeof title !== 'string' || !title.trim()) fail(usage, 2);
+      const externalId = flags.id !== undefined ? flags.id : flags['external-id'];
+      if (externalId !== undefined && (typeof externalId !== 'string' || !externalId.trim())) fail('--id needs a value', 2);
+      print(await c.post('/objects', {
+        kind: 'orbit.artifact', title: title.trim(),
+        externalId: externalId === undefined ? undefined : externalId.trim(),
+        data: {}, ...artifactWriteFields(flags),
+      }), flags); return 0;
     }
-    if (cmd === 'show') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}`), flags); return 0; }
-    if (cmd === 'revisions') { print(await c.get(`/objects/${encodeURIComponent(rest[0])}/revisions`), flags); return 0; }
+    if (cmd === 'show') {
+      const id = requiredId(rest[0], 'usage: orbit artifact show <artifact-id>');
+      print(await c.get(`/objects/${encodeURIComponent(id)}`), flags); return 0;
+    }
+    if (cmd === 'revisions') {
+      const id = requiredId(rest[0], 'usage: orbit artifact revisions <artifact-id>');
+      print(await c.get(`/objects/${encodeURIComponent(id)}/revisions`), flags); return 0;
+    }
     if (cmd === 'revise') {
-      const id = encodeURIComponent(rest[0]);
+      const id = requiredId(rest[0], 'usage: orbit artifact revise <artifact-id> [--text <text>|--file <path>|--stdin] [--expected-revision <id>]');
       const expected = expectedRevision(flags);
-      print(await c.post(`/objects/${id}/revisions`, {
+      print(await c.post(`/objects/${encodeURIComponent(id)}/revisions`, {
         content: readContent(flags, { what: 'artifact revision' }), source: 'cli', ...artifactWriteFields(flags),
         ...(expected !== undefined ? { expectedRevisionId: expected } : {}),
       }), flags); return 0;
     }
     if (cmd === 'feedback') {
-      print(await c.post(`/artifacts/${encodeURIComponent(rest[0])}/feedback`, {
-        text: readContent(flags, { what: 'feedback' }), idempotencyKey: flags['idempotency-key'] || `cli-${Date.now()}`,
+      const id = requiredId(rest[0], 'usage: orbit artifact feedback <artifact-id> [--text <text>|--file <path>|--stdin] [--idempotency-key <key>]');
+      const idem = textFlag(flags, 'idempotency-key', 'artifact feedback');
+      print(await c.post(`/artifacts/${encodeURIComponent(id)}/feedback`, {
+        text: readContent(flags, { what: 'feedback' }), idempotencyKey: idem || `cli-${Date.now()}`,
       }), flags); return 0;
     }
     fail(`unknown artifact command: ${cmd}`, 2);
@@ -367,10 +458,12 @@ async function main() {
 
   if (group === 'dispatch') {
     if (cmd === 'publish' || cmd === 'create') {
+      const usage = 'usage: orbit dispatch publish <file|-> [--title t] [--summary s] [--tag t] [--source url] [--slug s] [--draft]';
+      if (flags.title !== undefined && (typeof flags.title !== 'string' || !flags.title.trim())) fail('dispatch: --title needs a value', 2);
+      if (flags.slug !== undefined && (typeof flags.slug !== 'string' || !flags.slug.trim())) fail('dispatch: --slug needs a value', 2);
+      if (flags.file !== undefined && (typeof flags.file !== 'string' || !flags.file.trim())) fail('dispatch: --file needs a path', 2);
       const input = dispatchInput(flags, rest[0]);
-      if (!input.title || !input.slug || !input.content) {
-        fail('usage: orbit dispatch publish <file|-> [--title t] [--summary s] [--tag t] [--source url] [--slug s] [--draft]', 2);
-      }
+      if (!input.title || !input.slug || !input.content) fail(usage, 2);
       const made = await c.post('/dispatches', input);
       if (flags.draft || cmd === 'create') { print(made, flags); return 0; }
       const published = await c.post(`/dispatches/${encodeURIComponent(made.dispatch.id)}/publish`, {
@@ -387,60 +480,76 @@ async function main() {
       print(await c.get(`/dispatches/${encodeURIComponent(rest[0])}`), flags); return 0;
     }
     if (cmd === 'revise') {
-      const id = rest[0];
-      if (!id) fail('usage: orbit dispatch revise <id-or-slug> <file|->', 2);
-      const state = await c.get(`/dispatches/${encodeURIComponent(id)}`);
+      const id = requiredId(rest[0], 'usage: orbit dispatch revise <id-or-slug> <file|->');
+      if (flags['expected-revision'] !== undefined && (typeof flags['expected-revision'] !== 'string' || !flags['expected-revision'].trim())) fail('--expected-revision needs a revision id', 2);
       const content = dispatchInput(flags, rest[1]).content;
       if (!content) fail('dispatch revision content is empty', 2);
+      const state = await c.get(`/dispatches/${encodeURIComponent(id)}`);
       print(await c.post(`/dispatches/${encodeURIComponent(id)}/revisions`, {
         content, source: flags.source || 'cli', expectedRevisionId: flags['expected-revision'] || state.dispatch.currentRevisionId,
       }), flags); return 0;
     }
     if (cmd === 'archive') {
-      print(await c.post(`/dispatches/${encodeURIComponent(rest[0])}/archive`, {}), flags); return 0;
+      const id = requiredId(rest[0], 'usage: orbit dispatch archive <id-or-slug>');
+      print(await c.post(`/dispatches/${encodeURIComponent(id)}/archive`, {}), flags); return 0;
     }
     fail(`unknown dispatch command: ${cmd}`, 2);
   }
 
   if (group === 'inbox') {
     if (cmd === 'send') {
-      const body = readContent(flags, { what: 'inbox message', required: false });
-      const actions = [...repeated(flags, 'actions'), ...repeated(flags, 'options')];
-      const type = flags.type || (actions.length || flags.instruction ? 'decision' : 'message');
+      const usage = 'usage: orbit inbox send --title <title> [--text <body>|--file <path>|--stdin] [--type message|decision] [--actions a,b] [--instruction <text>] [--details json]';
+      const title = textFlag(flags, 'title', 'inbox send');
+      if (flags.type !== undefined && (typeof flags.type !== 'string' || !flags.type.trim())) fail('inbox send --type must be message or decision', 2);
+      const actions = [...repeatedFlag(flags, 'actions', 'inbox send'), ...repeatedFlag(flags, 'options', 'inbox send')];
+      const type = (typeof flags.type === 'string' && flags.type.trim()) || (actions.length || flags.instruction ? 'decision' : 'message');
       if (!['message', 'decision'].includes(type)) fail('inbox send --type must be message or decision', 2);
       let details;
-      if (flags.details) { try { details = JSON.parse(flags.details); } catch { fail('inbox send --details must be JSON', 2); } }
+      if (flags.details !== undefined) {
+        if (typeof flags.details !== 'string') fail('inbox send --details must be JSON', 2);
+        try { details = JSON.parse(flags.details); } catch { fail('inbox send --details must be JSON', 2); }
+      }
+      const body = readContent(flags, { what: 'inbox message', required: false });
+      // An item with no title, no body, no choices and no instruction is not an item.
+      // Choices/instruction/details alone are a real decision request, so allow those.
+      if (!title && !body.trim() && !actions.length && flags.instruction === undefined && details === undefined) fail(usage, 2);
       print(await c.post('/inbox', {
-        type, title: flags.title || (body || '').slice(0, 80) || '(untitled)', body,
-        summary: flags.summary, details,
+        type, title: title || body.slice(0, 80) || '(untitled)', body,
+        summary: textFlag(flags, 'summary', 'inbox send'), details,
         choices: actions, instruction: flags.instruction === true ? '' : flags.instruction,
-        externalId: flags.id, source: flags.source || 'cli',
+        externalId: textFlag(flags, 'id', 'inbox send'), source: textFlag(flags, 'source', 'inbox send') || 'cli',
       }), flags); return 0;
     }
     if (cmd === 'list') { print(await c.get('/inbox', { query: { scope: flags.scope || flags.status || 'all' } }), flags); return 0; }
     if (cmd === 'show') { print(await c.get(`/inbox/${encodeURIComponent(rest[0])}`), flags); return 0; }
     if (cmd === 'respond') {
+      const usage = 'usage: orbit inbox respond <request-id> [--actions a,b | --instruction <text> | --text <text>]';
+      const id = requiredId(rest[0], usage);
       const body = {};
-      if (flags.actions !== undefined) body.choices = repeated(flags, 'actions');
+      if (flags.actions !== undefined) body.choices = repeatedFlag(flags, 'actions', 'inbox respond');
       if (flags.instruction !== undefined || contentSources(flags).length) {
         body.instruction = typeof flags.instruction === 'string'
           ? flags.instruction
           : flags.instruction === true ? '' : readContent(flags, { what: 'instruction', required: false });
       }
-      print(await c.patch(`/inbox/${encodeURIComponent(rest[0])}/selections`, body), flags); return 0;
+      if (!(Array.isArray(body.choices) && body.choices.length) && body.instruction === undefined) fail(usage, 2);
+      print(await c.patch(`/inbox/${encodeURIComponent(id)}/selections`, body), flags); return 0;
     }
     if (cmd === 'submit') {
-      const body = { idempotencyKey: flags['idempotency-key'] || `cli-${Date.now()}` };
-      if (flags.actions !== undefined) body.choices = repeated(flags, 'actions');
+      const id = requiredId(rest[0], 'usage: orbit inbox submit <request-id> [--actions a,b | --instruction <text> | --text <text>]');
+      const idem = textFlag(flags, 'idempotency-key', 'inbox submit');
+      const body = { idempotencyKey: idem || `cli-${Date.now()}` };
+      if (flags.actions !== undefined) body.choices = repeatedFlag(flags, 'actions', 'inbox submit');
       if (flags.instruction !== undefined || contentSources(flags).length) {
         body.instruction = typeof flags.instruction === 'string'
           ? flags.instruction
           : flags.instruction === true ? '' : readContent(flags, { what: 'instruction', required: false });
       }
-      print(await c.post(`/inbox/${encodeURIComponent(rest[0])}/submit`, body), flags); return 0;
+      print(await c.post(`/inbox/${encodeURIComponent(id)}/submit`, body), flags); return 0;
     }
     if (cmd === 'close') {
-      print(await c.post(`/inbox/${encodeURIComponent(rest[0])}/close`, {}), flags); return 0;
+      const id = requiredId(rest[0], 'usage: orbit inbox close <request-id>');
+      print(await c.post(`/inbox/${encodeURIComponent(id)}/close`, {}), flags); return 0;
     }
     fail(`unknown inbox command: ${cmd}`, 2);
   }
@@ -449,10 +558,20 @@ async function main() {
     if (cmd === 'pending') { print(await c.get('/agent/actions', { query: { limit: flags.limit } }), flags); return 0; }
     const act = { claim: 'claim', progress: 'progress', complete: 'complete', fail: 'fail' }[cmd];
     if (!act) fail(`unknown actions command: ${cmd}`, 2);
-    const body = cmd === 'progress' ? { message: flags.message || flags.text, reply: flags.message || flags.text }
-      : cmd === 'fail' ? { error: flags.error || 'failed', retryable: flags.retryable !== 'false' }
-      : cmd === 'complete' ? { reply: flags.message, revisionId: flags.revision } : { worker: flags.worker || 'orbit-cli' };
-    print(await c.post(`/agent/actions/${encodeURIComponent(rest[0])}/${act}`, body), flags); return 0;
+    const id = requiredId(rest[0], `usage: orbit actions ${cmd} <action-id>`);
+    let body;
+    if (cmd === 'progress') {
+      const message = textFlag(flags, 'message', 'actions progress') ?? textFlag(flags, 'text', 'actions progress');
+      if (!message) fail('usage: orbit actions progress <action-id> --message <text>', 2);
+      body = { message, reply: message };
+    } else if (cmd === 'fail') {
+      body = { error: textFlag(flags, 'error', 'actions fail') || 'failed', retryable: flags.retryable !== 'false' };
+    } else if (cmd === 'complete') {
+      body = { reply: textFlag(flags, 'message', 'actions complete'), revisionId: textFlag(flags, 'revision', 'actions complete') };
+    } else {
+      body = { worker: textFlag(flags, 'worker', 'actions claim') || 'orbit-cli' };
+    }
+    print(await c.post(`/agent/actions/${encodeURIComponent(id)}/${act}`, body), flags); return 0;
   }
 
   if (group === 'watch') {
