@@ -109,11 +109,13 @@ function parse(argv) {
 function printHelp() {
   console.log(`orbit ${VERSION}\n\n` +
     '  orbit login --url <base> --token <token>\n  orbit status | config show\n' +
+    '  orbit resolve <id>   (any copied Orbit id → object, revision, Work context)\n' +
     '  orbit object create|get|list|update|revisions|relations\n' +
     '  orbit artifact create|show|revisions|revise|feedback\n' +
     '  orbit dispatch publish <file>|list|show|revise|archive\n' +
     '  orbit article ...  (compatibility alias for dispatch)\n' +
     '  orbit inbox send|list|show|respond|close|submit\n' +
+    '  orbit work list|show <id>\n' +
     '  orbit actions pending|claim|progress|complete|fail\n' +
     '  orbit eval status|batch|item|pair|resume|splits|pending|completed|label|export\n' +
     '  orbit watch [--object <id>] [--interval 2]\n' +
@@ -166,6 +168,7 @@ function print(data, flags) {
   }
   if (data?.item) return print(data.item, flags);
   if (data?.items) return print(data.items, flags);
+  if (data?.work) { for (const w of data.work) console.log(`${w.id}\t${w.state}\t${w.mode || 'guided'}\t${w.title}`); return; }
   if (data?.active && data?.outbox) {
     console.log('ACTIVE'); print(data.active, flags); console.log('OUTBOX'); print(data.outbox, flags); return;
   }
@@ -382,6 +385,66 @@ async function main() {
   }
 
   const c = new Client(cfg);
+
+  if (group === 'resolve') {
+    const usage = 'usage: orbit resolve <id>  (any copied Orbit id: object uuid, work_… , inbox item, artifact slug)';
+    const id = requiredId(cmd, usage);
+    let object;
+    try {
+      object = (await c.get(`/objects/${encodeURIComponent(id)}`)).object;
+    } catch (e) {
+      // The one failure an agent must be able to explain without guessing.
+      if (e.status === 404) fail(`no object "${id}" in this workspace. Check the id, and that the token belongs to the workspace that owns it.`, 1);
+      if (e.status === 403) fail(`"${id}" exists but is not readable with this credential (${e.code || 'forbidden'}).`, 1);
+      fail(e.message, 1);
+    }
+    if (!object) fail(`no object "${id}" in this workspace.`, 1);
+    // Direct lookups only: one object read plus the one kind-specific read that gives
+    // the agent the context it needs (current revision for an artifact, the thread for
+    // a Work session). Never a workspace scan.
+    const extra = {};
+    try {
+      if (object.kind === 'orbit.artifact') {
+        const revs = await c.get(`/objects/${encodeURIComponent(object.id)}/revisions`);
+        extra.revisions = revs.revisions || [];
+        extra.currentRevision = (extra.revisions || []).find((r) => r.id === object.currentRevisionId)
+          || (extra.revisions || []).slice(-1)[0] || null;
+      } else if (object.kind === 'orbit.work') {
+        const thread = await c.get(`/work/${encodeURIComponent(object.id)}`);
+        extra.work = thread.work || null;
+        extra.turns = (thread.messages || []).length;
+        extra.currentPlan = thread.currentPlan || null;
+      }
+    } catch (e) {
+      // A missing kind-specific read is not a failed resolution: the object itself
+      // resolved, and the agent can still act on the id.
+      extra.detailError = e.code || e.message;
+    }
+    const resolved = { kind: object.kind, id: object.id, title: object.title, status: object.status, ...extra, object };
+    if (flags.json) { console.log(JSON.stringify(resolved, null, 2)); return 0; }
+    console.log(`${object.kind}\t${object.id}\t${object.title}\t${object.status}`);
+    if (extra.currentRevision) console.log(`revision\tV${extra.currentRevision.number}\t${extra.currentRevision.id}`);
+    if (extra.work) console.log(`work\t${extra.work.state}\t${extra.work.mode || 'guided'}\tturns=${extra.turns}${extra.currentPlan ? `\tplan=${extra.currentPlan.status}` : ''}`);
+    if (extra.detailError) console.log(`detail\tunavailable: ${extra.detailError}`);
+    return 0;
+  }
+
+  if (group === 'work') {
+    if (cmd === 'list') { print(await c.get('/work'), flags); return 0; }
+    if (cmd === 'show') {
+      const id = requiredId(rest[0], 'usage: orbit work show <work-session-id>');
+      const data = await c.get(`/work/${encodeURIComponent(id)}`);
+      if (flags.json) { print(data, flags); return 0; }
+      const w = data.work || {};
+      console.log(`${w.id}\t${w.state}\t${w.mode || 'guided'}\t${w.title}`);
+      if (w.goal) console.log(`goal\t${w.goal}`);
+      for (const m of (data.messages || []).slice(-5)) {
+        console.log(`${m.role}\t${String(m.createdAt || '').slice(0, 16)}\t${String(m.text || '').replace(/\s+/g, ' ').slice(0, 160)}`);
+      }
+      return 0;
+    }
+    fail('unknown work command. usage: orbit work list | orbit work show <id>', 2);
+  }
 
   if (group === 'object') {
     if (cmd === 'create') {
