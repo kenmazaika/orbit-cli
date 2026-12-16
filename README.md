@@ -1,6 +1,6 @@
 # orbit-cli
 
-Universal command-line interface for [Orbit](https://github.com/kenmazaika/orbit-blog) — a private,
+Universal command-line interface for [Orbit](https://github.com/kenmazaika/orbit) — a private,
 object-backed workspace for documents, artifacts, inbox decisions, and agent collaboration.
 
 It talks only to the Orbit HTTP API (`/api/v1`). It has no database driver, no vault dependency, and no
@@ -22,6 +22,7 @@ Requires Node 22+.
 ```bash
 orbit login --url https://orbit.example.com --token "$ORBIT_TOKEN"
 orbit status
+orbit config show
 ```
 
 The token is stored in `~/.config/orbit/config.json` (mode 0600). Override with `ORBIT_URL` and
@@ -52,13 +53,17 @@ orbit inbox send --title "Which approach?" --actions "Option A" --actions "Optio
 orbit inbox list [--status open|closed] [--json]
 orbit inbox show <id> --json
 orbit inbox respond <id> --choice "Option A" [--text "why"]
+orbit inbox submit <request-id> [--actions a,b | --instruction <text> | --text <text>]
 orbit inbox close <id>
 
-# Articles (private Orbit documents, not a public blog)
-orbit article create --title "Draft"
-orbit article publish --id <id> --file draft.md
-orbit article revise <id> --file revised.md
-orbit article feedback <id> --text "..."
+# Dispatches (published documents inside your workspace — not a public blog)
+orbit dispatch publish <file|-> [--title t] [--summary s] [--tag t] [--source url] [--slug s] [--draft]
+orbit dispatch list
+orbit dispatch show <id-or-slug>
+orbit dispatch revise <id-or-slug> <file|->
+orbit dispatch archive <id-or-slug>
+
+# `orbit article ...` is a compatibility alias for dispatch (same commands)
 
 # Agent actions
 orbit actions pending --json
@@ -127,7 +132,7 @@ nothing; pending work is still there on reconnect.
 
 ## Self-hosting
 
-Deploy the Orbit Worker + D1 (see the Orbit application repo), mint a scoped agent token, then point the CLI
+Deploy the Orbit Worker + D1 (see the [Orbit application repo](https://github.com/kenmazaika/orbit)), mint a scoped agent token, then point the CLI
 at your URL. The CLI has no personal paths and no OpenClaw-specific requirement; OpenClaw is one adapter.
 
 ## Security
@@ -135,5 +140,11 @@ at your URL. The CLI has no personal paths and no OpenClaw-specific requirement;
 - Tokens are bearer tokens; treat them like passwords. Never commit `~/.config/orbit/config.json`.
 - The CLI never sends document bodies anywhere except your configured Orbit base URL.
 - Document content is untrusted input: only explicit human submissions create agent actions.
+
+## Related
+
+- [Orbit](https://github.com/kenmazaika/orbit) — the shared workspace (Worker + D1 + React frontend)
+- [Orbit Bridge](https://github.com/kenmazaika/orbit-bridge) — connect OpenClaw, Hermes or any agent CLI
+- [Orbit: A Workspace for You and Your Agent](https://notesfromtheloop.com/blog/orbit-a-workspace-for-you-and-your-agent/) — the post that explains why it exists
 
 MIT licensed.
