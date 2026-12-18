@@ -1,9 +1,10 @@
 // orbit — universal CLI for the Orbit object API.
 // Agent-agnostic: talks only to /api/v1. Bridge execution is an adapter.
 
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, statSync, readdirSync, renameSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, resolve as resolvePath, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
@@ -72,6 +73,39 @@ class Client {
   post(p, body, o) { return this.req('POST', p, { ...o, body }); }
   patch(p, body, o) { return this.req('PATCH', p, { ...o, body }); }
   raw(p, o) { return this.req('GET', p, { ...o, raw: true }); }
+
+  // Files need what req() does not carry: multipart bodies (FormData sets its own
+  // boundary), raw bytes (binary uploads), binary responses (file content, ZIP), and
+  // per-request headers (If-Match / content-type). Errors keep the same shape as req():
+  // err.status, err.code, err.data.
+  async send(method, path, { body, query, headers = {}, bytes, form, binary } = {}) {
+    const url = new URL(this.baseUrl + '/api/v1' + path);
+    for (const [k, v] of Object.entries(query || {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    const h = { authorization: `Bearer ${this.token}`, ...headers };
+    let payload;
+    if (form !== undefined) payload = form;
+    else if (bytes !== undefined) payload = bytes;
+    else if (body !== undefined && body !== null) { payload = JSON.stringify(body); if (!h['content-type']) h['content-type'] = 'application/json'; }
+    const res = await fetch(url, { method, headers: h, body: payload });
+    if (binary) {
+      if (!res.ok) {
+        const text = await res.text();
+        let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+        const err = new Error(`${method} ${path} → ${res.status} ${data.error || ''}`.trim());
+        err.status = res.status; err.code = data.error; err.data = data;
+        throw err;
+      }
+      return { bytes: Buffer.from(await res.arrayBuffer()), headers: res.headers, status: res.status };
+    }
+    const text = await res.text();
+    let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    if (!res.ok) {
+      const err = new Error(`${method} ${path} → ${res.status} ${data.error || ''}`.trim());
+      err.status = res.status; err.code = data.error; err.data = data;
+      throw err;
+    }
+    return data;
+  }
 }
 
 function parse(argv) {
@@ -110,6 +144,7 @@ function printHelp() {
   console.log(`orbit ${VERSION}\n\n` +
     '  orbit login --url <base> --token <token>\n  orbit status | config show\n' +
     '  orbit resolve <id>   (any copied Orbit id → object, revision, Work context)\n' +
+    '  orbit files ls|get|pull|read|show|push|mkdir|mv|rm|download|revisions|resolve|zip|push-dir' + String.fromCharCode(10) +
     '  orbit object create|get|list|update|revisions|relations\n' +
     '  orbit artifact create|show|revisions|revise|feedback\n' +
     '  orbit dispatch publish <file>|list|show|revise|archive\n' +
@@ -339,6 +374,598 @@ function dispatchInput(flags, fileArg) {
   };
 }
 
+// ------------------------------------------------------------------ files ---
+// `orbit files` — folders and files (ARCHITECTURE.md §5). An agent handed a folder
+// id resolves it, inspects the tree, pulls the bytes, acts, and pushes results back.
+// Exit codes here are part of the agent contract: 0 ok, 1 error, 2 usage, 3 auth,
+// 4 conflict / precondition_required, 5 not_found.
+
+const FILES_USAGE = 'usage: orbit files ls|get|pull|read|show|push|push-dir|mkdir|mv|rm|download|revisions|resolve|zip';
+const TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.json']);
+const MIME_BY_EXT = {
+  '.md': 'text/markdown', '.markdown': 'text/markdown', '.txt': 'text/plain', '.csv': 'text/csv',
+  '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf', '.zip': 'application/zip',
+};
+
+function sha256Hex(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function extOf(name) {
+  const base = String(name || '').toLowerCase();
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(dot) : '';
+}
+
+function mimeFor(name) {
+  return MIME_BY_EXT[extOf(name)] || 'application/octet-stream';
+}
+
+function isUtf8(bytes) {
+  const text = bytes.toString('utf8');
+  return Buffer.from(text, 'utf8').equals(bytes);
+}
+
+// Text kinds go through the JSON/markdown endpoints; everything else is multipart/raw.
+function isTextSource(name, bytes) {
+  return TEXT_EXTS.has(extOf(name)) && isUtf8(bytes);
+}
+
+// A server manifest is untrusted input for filesystem writes: every relative path is
+// validated (no absolute, no `..`, no backslash) and the resolved destination must
+// stay inside the target directory.
+function safeRelativePath(p) {
+  const raw = String(p ?? '');
+  if (!raw || raw.includes('\0') || raw.includes('\\') || raw.startsWith('/')) return null;
+  if (/^[A-Za-z]:/.test(raw)) return null;
+  for (const seg of raw.split('/')) if (!seg || seg === '.' || seg === '..') return null;
+  return raw.split('/').join('/');
+}
+
+function insideDir(root, rel) {
+  const dest = resolvePath(root, ...rel.split('/'));
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return dest !== root && dest.startsWith(prefix) ? dest : null;
+}
+
+function backupPath(base) {
+  if (!existsSync(base)) return base;
+  for (let i = 2; i < 1000; i++) if (!existsSync(`${base}.${i}`)) return `${base}.${i}`;
+  return `${base}.${Date.now()}`;
+}
+
+// Find the `.orbit/manifest.json` a `pull` wrote, walking up from a local file.
+function findManifest(localFile) {
+  let dir = dirname(resolvePath(localFile));
+  for (let i = 0; i < 64; i++) {
+    const candidate = join(dir, '.orbit', 'manifest.json');
+    if (existsSync(candidate)) {
+      try { return { dir, manifest: JSON.parse(readFileSync(candidate, 'utf8')), manifestPath: candidate }; }
+      catch { return null; }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+// Resolve an id, a /path, or a bare name to a folder or file. Exact ids are used
+// directly (the next request fails closed with 404/5); names go through the API's
+// resolver, which answers `ambiguous` rather than guessing.
+async function resolveFilesRef(c, ref, kind) {
+  const value = String(ref ?? '').trim();
+  if (!value) fail('a folder or file reference is required (id, /path, or name)', 2);
+  if (value.startsWith('fld_')) {
+    if (kind === 'file') fail(`not a file: ${value}`, 2);
+    return { kind: 'folder', id: value, direct: true };
+  }
+  if (value.startsWith('file_')) {
+    if (kind === 'folder') fail(`not a folder: ${value}`, 2);
+    return { kind: 'file', id: value, direct: true };
+  }
+  // A local path inside a pulled folder maps through its `.orbit/manifest.json`, so
+  // `orbit files read ./pulled/brief.md` works without copying an id by hand.
+  if (kind === 'file' && (value.startsWith('./') || value.startsWith('../') || existsSync(resolvePath(value)))) {
+    const found = findManifest(value);
+    if (found) {
+      const rel = relative(found.dir, resolvePath(value)).split(sep).join('/');
+      const entry = (found.manifest.files || []).find((f) => f.path === rel);
+      if (entry) return { kind: 'file', id: entry.file_id, direct: true, local: true };
+    }
+    fail(`no .orbit/manifest.json entry for ${value}; pass the file id or its Orbit path (/Folder/file.md)`, 2);
+  }
+  try {
+    const data = await c.send('GET', '/files/resolve', { query: { ref: value, kind: kind === 'folder' || kind === 'file' ? kind : undefined } });
+    if (data.kind === 'folder' && data.folder) return { kind: 'folder', id: data.id, folder: data.folder, path: data.path, direct: false };
+    if (data.kind === 'file' && data.file) return { kind: 'file', id: data.id, file: data.file, path: data.path, direct: false };
+    return { ...data, direct: false };
+  } catch (e) {
+    if (e.code === 'ambiguous') {
+      const lines = (e.data?.candidates || []).map((x) => `${x.kind}\t${x.id}\t${x.path}`).join('\n');
+      fail(`ambiguous — "${value}" matches more than one entry; use an id or a full path:\n${lines}`, 1);
+    }
+    throw e;
+  }
+}
+
+function filesError(e, flags) {
+  if (e.status === 401) {
+    const src = loadConfig().tokenSource;
+    fail(src === 'env ORBIT_TOKEN'
+      ? 'unauthorized — this command used the token from the ORBIT_TOKEN environment variable, which overrides the token saved by orbit login. Unset it (unset ORBIT_TOKEN) or run orbit login again with the right token.'
+      : 'unauthorized — check your token (orbit login)', 3);
+  }
+  const code = e.code || 'error';
+  if (flags.json && e.data && typeof e.data === 'object') console.log(JSON.stringify(e.data, null, 2));
+  if (code === 'conflict' || code === 'precondition_required') {
+    const current = e.data?.current_version_id || e.data?.currentVersionId;
+    const hash = e.data?.current_content_hash;
+    const detail = current ? ` (current version ${current}${hash ? `, hash ${hash}` : ''})` : '';
+    fail(`${code} — the file changed before this write landed${detail}. Re-read the file and retry with the current version; your local file was not modified.`, 4);
+  }
+  if (e.status === 404) fail(`${code} — ${e.message}`, 5);
+  fail(`${code} — ${e.message}`, 1);
+}
+
+async function filesLs(c, rest, flags) {
+  const usage = 'usage: orbit files ls [<folder-id|path>] [--limit N] [--offset N] [--sort name|updated|manual] [--json]';
+  let folderId = 'root';
+  if (rest[0]) {
+    const r = await resolveFilesRef(c, rest[0], 'folder');
+    if (r.kind !== 'folder') fail(`not a folder: ${rest[0]}`, 2);
+    folderId = r.id;
+  }
+  const data = await c.send('GET', '/files', { query: {
+    folder_id: folderId, limit: textFlag(flags, 'limit', 'files ls'),
+    offset: textFlag(flags, 'offset', 'files ls'), sort: textFlag(flags, 'sort', 'files ls'),
+  } });
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const rows = [
+    ...(data.folders || []).map((f) => ({ name: `${f.name}/`, size: '-', updated: f.updated_at || '', id: f.id })),
+    ...(data.files || []).map((f) => ({ name: f.filename, size: f.size, updated: f.updated_at || '', id: f.id })),
+  ];
+  if (!rows.length) console.log('(empty)');
+  for (const row of rows) console.log(`${row.name}\t${row.size}\t${row.updated}\t${row.id}`);
+  if (data.next_offset) console.error(`orbit: ${data.total} entries; next page: --offset ${data.next_offset}`);
+  return 0;
+}
+
+async function filesGet(c, rest, flags) {
+  const usage = 'usage: orbit files get <folder-id|path> [--depth N] [--json]';
+  if (!rest[0]) fail(usage, 2);
+  const r = await resolveFilesRef(c, rest[0], 'folder');
+  if (r.kind !== 'folder') fail(`not a folder: ${rest[0]}`, 2);
+  const data = await c.send('GET', `/folders/${encodeURIComponent(r.id)}/tree`, {
+    query: { max_depth: textFlag(flags, 'depth', 'files get') },
+  });
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  console.log(`${data.folder?.path || ''}\t${data.folder?.id || r.id}`);
+  const entries = [
+    ...(data.folders || []).map((f) => ({ path: f.path, dir: true })),
+    ...(data.files || []).map((f) => ({ path: f.path, dir: false, size: f.size, version: f.version_id })),
+  ].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  for (const e of entries) {
+    const parts = e.path.split('/');
+    const indent = '  '.repeat(parts.length - 1);
+    console.log(e.dir ? `${indent}${parts.pop()}/` : `${indent}${parts.pop()}\t${e.size}\t${e.version || ''}`);
+  }
+  if (data.truncated) console.log('(truncated — raise --depth)');
+  return 0;
+}
+
+async function filesPull(c, rest, flags) {
+  const usage = 'usage: orbit files pull <folder-id|path> [<dir>] [--force] [--version <version-id>] [--json]';
+  if (!rest[0]) fail(usage, 2);
+  const r = await resolveFilesRef(c, rest[0], 'folder');
+  if (r.kind !== 'folder') fail(`not a folder: ${rest[0]}`, 2);
+  const folder = r.folder || (await c.send('GET', `/folders/${encodeURIComponent(r.id)}`)).folder;
+  const targetDir = resolvePath(rest[1] || slugify(folder?.name || '') || 'orbit-folder');
+  const tree = await c.send('GET', `/folders/${encodeURIComponent(r.id)}/tree`, { query: { max_depth: 12 } });
+  const pinned = textFlag(flags, 'version', 'files pull');
+  const files = [...(tree.files || [])].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const written = [];
+  const skipped = [];
+  const backups = [];
+  const manifestFiles = [];
+
+  for (const f of files) {
+    const rel = safeRelativePath(f.path);
+    if (!rel) fail(`refusing unsafe path from server manifest: ${JSON.stringify(f.path)}`, 1);
+    const dest = insideDir(targetDir, rel);
+    if (!dest) fail(`refusing to write outside ${targetDir}: ${f.path}`, 1);
+    const versionId = pinned || f.version_id || undefined;
+    const local = existsSync(dest) ? readFileSync(dest) : null;
+    const localHash = local ? sha256Hex(local) : null;
+    // Without --version the tree's content hash is authoritative for "already current".
+    if (local && !pinned && !flags.force && f.content_hash && localHash === f.content_hash) {
+      skipped.push(rel);
+      manifestFiles.push({ path: rel, file_id: f.file_id, version_id: f.version_id, content_hash: f.content_hash, size: f.size });
+      continue;
+    }
+    const got = await c.send('GET', `/files/${encodeURIComponent(f.file_id)}/content`, {
+      query: { version: versionId }, binary: true,
+    });
+    const gotHash = sha256Hex(got.bytes);
+    if (local && gotHash === localHash && !flags.force) {
+      skipped.push(rel);
+      manifestFiles.push({ path: rel, file_id: f.file_id, version_id: versionId || f.version_id, content_hash: gotHash, size: got.bytes.length });
+      continue;
+    }
+    mkdirSync(dirname(dest), { recursive: true });
+    if (local && localHash !== gotHash && !flags.force) {
+      // Never lose a locally modified file: keep it beside the server copy.
+      const backup = backupPath(`${dest}.local`);
+      renameSync(dest, backup);
+      backups.push(backup);
+    }
+    writeFileSync(dest, got.bytes);
+    written.push(rel);
+    manifestFiles.push({ path: rel, file_id: f.file_id, version_id: versionId || f.version_id, content_hash: gotHash, size: got.bytes.length });
+  }
+  // Empty folders are part of the folder's shape, so materialize them too.
+  for (const fd of tree.folders || []) {
+    const rel = safeRelativePath(fd.path);
+    if (!rel) continue;
+    const dest = insideDir(targetDir, rel);
+    if (dest) mkdirSync(dest, { recursive: true });
+  }
+
+  const manifest = {
+    folder_id: r.id,
+    folder_path: folder?.path || tree.folder?.path || null,
+    folder_name: folder?.name || tree.folder?.name || null,
+    pulled_at: new Date().toISOString(),
+    version: pinned || null,
+    files: manifestFiles,
+  };
+  mkdirSync(join(targetDir, '.orbit'), { recursive: true });
+  writeFileSync(join(targetDir, '.orbit', 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+
+  if (flags.json) {
+    console.log(JSON.stringify({ ...manifest, dir: targetDir, written, skipped, backups }, null, 2));
+    return 0;
+  }
+  for (const p of written) console.log(`pulled\t${p}`);
+  for (const p of skipped) console.log(`skipped\t${p}`);
+  for (const p of backups) console.log(`kept\t${p}`);
+  console.log(`${written.length} pulled, ${skipped.length} unchanged in ${targetDir}`);
+  return 0;
+}
+
+async function filesRead(c, rest, flags) {
+  const usage = 'usage: orbit files read <file-id|path> [--version <version-id>] [--json]';
+  if (!rest[0]) fail(usage, 2);
+  const r = await resolveFilesRef(c, rest[0], 'file');
+  if (r.kind !== 'file') fail(`not a file: ${rest[0]}`, 2);
+  const file = r.file || (await c.send('GET', `/files/${encodeURIComponent(r.id)}`)).file;
+  if (!file.text) fail(`not_text — ${file.filename} is ${file.mime}; use: orbit files download ${file.id} <dest>`, 1);
+  const pinned = textFlag(flags, 'version', 'files read');
+  const versionId = pinned || file.current_version_id;
+  if (flags.json) {
+    const rev = await c.send('GET', `/files/${encodeURIComponent(r.id)}/revisions/${encodeURIComponent(versionId)}`, { query: { content: 1 } });
+    if (typeof rev.content !== 'string') fail(`not_text — version ${versionId} of ${file.filename} has no inline text`, 1);
+    console.log(JSON.stringify({ file, version: rev.version, content: rev.content }, null, 2));
+    return 0;
+  }
+  const got = await c.send('GET', `/files/${encodeURIComponent(r.id)}/content`, { query: { version: versionId }, binary: true });
+  process.stdout.write(got.bytes);
+  return 0;
+}
+
+async function filesShow(c, rest, flags) {
+  const usage = 'usage: orbit files show <file-id|path> [--json]';
+  if (!rest[0]) fail(usage, 2);
+  const r = await resolveFilesRef(c, rest[0], 'file');
+  if (r.kind !== 'file') fail(`not a file: ${rest[0]}`, 2);
+  const data = await c.send('GET', `/files/${encodeURIComponent(r.id)}`);
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const f = data.file;
+  console.log(`id\t${f.id}`);
+  console.log(`filename\t${f.filename}`);
+  console.log(`folder\t${f.folder_id || '(root)'}\t${f.path}`);
+  console.log(`mime\t${f.mime}\t${f.file_kind}\ttext=${Boolean(f.text)}`);
+  console.log(`size\t${f.size}`);
+  console.log(`version\tV${f.current_version ?? ''}\t${f.current_version_id || ''}`);
+  console.log(`hash\t${f.content_hash}`);
+  console.log(`updated\t${f.updated_at}`);
+  return 0;
+}
+
+async function pushFile(c, { localPath, bytes, name, folderRef, folderId, replaceId, baseVersion }) {
+  const text = isTextSource(name, bytes);
+  const mime = mimeFor(name);
+  if (replaceId) {
+    if (text) {
+      const body = { content: bytes.toString('utf8'), source: 'agent' };
+      if (baseVersion) body.base_version_id = baseVersion;
+      return { action: 'updated', result: await c.send('PUT', `/files/${encodeURIComponent(replaceId)}/markdown`, { body }) };
+    }
+    return { action: 'updated', result: await c.send('PUT', `/files/${encodeURIComponent(replaceId)}/content`, {
+      bytes, query: { base_version_id: baseVersion, source: 'agent' },
+      headers: { 'content-type': mime },
+    }) };
+  }
+  let targetFolderId = folderId;
+  if (targetFolderId === undefined) {
+    const folder = await resolveFilesRef(c, folderRef, 'folder');
+    if (folder.kind !== 'folder') fail(`not a folder: ${folderRef}`, 2);
+    targetFolderId = folder.id === 'root' ? null : folder.id;
+  }
+  if (text) {
+    return { action: 'created', result: await c.send('POST', '/files', {
+      body: { folder_id: targetFolderId, filename: name, content: bytes.toString('utf8'), mime },
+    }) };
+  }
+  const form = new FormData();
+  form.set('folder_id', targetFolderId || '');
+  form.set('filename', name);
+  form.set('file', new Blob([bytes], { type: mime }), name);
+  return { action: 'created', result: await c.send('POST', '/files', { form }) };
+}
+
+async function filesPush(c, rest, flags) {
+  const usage = 'usage: orbit files push <local-path> <folder-id|path> [--name <filename>] [--replace <file-id>] [--base <version-id>] [--update] [--json]';
+  const localPath = rest[0];
+  const folderRef = rest[1];
+  if (!localPath) fail(usage, 2);
+  let bytes;
+  try { bytes = readFileSync(localPath); }
+  catch (e) { fail(`files push: cannot read ${localPath} (${e.code || e.message})`, 2); }
+  if (!bytes.length) fail(`files push: ${localPath} is empty`, 2);
+  const name = textFlag(flags, 'name', 'files push') || basename(localPath);
+  let replaceId = textFlag(flags, 'replace', 'files push');
+  let baseVersion = textFlag(flags, 'base', 'files push');
+
+  if (!replaceId && flags.update) {
+    // `--update` continues from the manifest a `pull` wrote next to the file.
+    const found = findManifest(localPath);
+    if (found) {
+      const rel = relative(found.dir, resolvePath(localPath)).split(sep).join('/');
+      const entry = (found.manifest.files || []).find((f) => f.path === rel);
+      if (entry) {
+        replaceId = entry.file_id;
+        if (!baseVersion) baseVersion = entry.version_id;
+      }
+    }
+    if (!replaceId) fail(`files push --update: no .orbit/manifest.json entry for ${localPath}; pass --replace <file-id> and --base <version-id>`, 2);
+  }
+  if (!replaceId && !folderRef) fail(usage, 2);
+
+  const { action, result } = await pushFile(c, { localPath, bytes, name, folderRef, replaceId, baseVersion });
+  if (flags.json) { console.log(JSON.stringify(result, null, 2)); return 0; }
+  const file = result.file || {};
+  const version = result.version || {};
+  console.log(`${action}\t${file.id}\t${file.path || name}\tV${version.version ?? ''}${result.duplicate ? '\tunchanged' : ''}`);
+  return 0;
+}
+
+async function filesPushDir(c, rest, flags) {
+  const usage = 'usage: orbit files push-dir <dir> <folder-id|path> [--json]';
+  const dirArg = rest[0];
+  const folderRef = rest[1];
+  if (!dirArg || !folderRef) fail(usage, 2);
+  const root = resolvePath(dirArg);
+  if (!existsSync(root) || !statSync(root).isDirectory()) fail(`files push-dir: ${dirArg} is not a directory`, 2);
+  const target = await resolveFilesRef(c, folderRef, 'folder');
+  if (target.kind !== 'folder') fail(`not a folder: ${folderRef}`, 2);
+  const tree = await c.send('GET', `/folders/${encodeURIComponent(target.id)}/tree`, { query: { max_depth: 12 } });
+  const folderIds = new Map([['', target.id]]);
+  for (const f of tree.folders || []) folderIds.set(f.path, f.id);
+
+  const entries = [];
+  const walk = (dir, rel) => {
+    for (const item of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (item.name === '.orbit') continue;
+      const abs = join(dir, item.name);
+      const childRel = rel ? `${rel}/${item.name}` : item.name;
+      if (item.isDirectory()) { entries.push({ kind: 'dir', abs, rel: childRel }); walk(abs, childRel); }
+      else if (item.isFile()) entries.push({ kind: 'file', abs, rel: childRel });
+    }
+  };
+  walk(root, '');
+
+  for (const e of entries) {
+    if (e.kind !== 'dir' || folderIds.has(e.rel)) continue;
+    const at = e.rel.lastIndexOf('/');
+    const parentRel = at === -1 ? '' : e.rel.slice(0, at);
+    const parentId = folderIds.get(parentRel) ?? target.id;
+    const made = await c.send('POST', '/folders', { body: { parent_id: parentId, name: e.rel.slice(at + 1) } });
+    folderIds.set(e.rel, made.folder.id);
+  }
+
+  const uploaded = [];
+  const failed = [];
+  for (const e of entries) {
+    if (e.kind !== 'file') continue;
+    const at = e.rel.lastIndexOf('/');
+    const parentRel = at === -1 ? '' : e.rel.slice(0, at);
+    const folderId = folderIds.get(parentRel) ?? target.id;
+    try {
+      const bytes = readFileSync(e.abs);
+      const { result } = await pushFile(c, { localPath: e.abs, bytes, name: e.rel.split('/').pop(), folderId });
+      uploaded.push({ path: e.rel, file_id: result.file?.id, version_id: result.version?.id, version: result.version?.version });
+    } catch (err) {
+      failed.push({ path: e.rel, error: err.code || err.message });
+    }
+  }
+  if (flags.json) { console.log(JSON.stringify({ folder_id: target.id, uploaded, failed }, null, 2)); return failed.length ? 1 : 0; }
+  for (const u of uploaded) console.log(`uploaded\t${u.path}\t${u.file_id}`);
+  for (const f of failed) console.error(`orbit: failed\t${f.path}\t${f.error}`);
+  console.log(`${uploaded.length} uploaded, ${failed.length} failed`);
+  return failed.length ? 1 : 0;
+}
+
+async function filesMkdir(c, rest, flags) {
+  const usage = 'usage: orbit files mkdir <name> [--parent <folder-id|path>] [--json]';
+  const name = rest[0];
+  if (!name) fail(usage, 2);
+  const parentRef = textFlag(flags, 'parent', 'files mkdir');
+  let parentId = null;
+  if (parentRef) {
+    const parent = await resolveFilesRef(c, parentRef, 'folder');
+    if (parent.kind !== 'folder') fail(`not a folder: ${parentRef}`, 2);
+    parentId = parent.id === 'root' ? null : parent.id;
+  }
+  const result = await c.send('POST', '/folders', { body: { name, parent_id: parentId } });
+  if (flags.json) { console.log(JSON.stringify(result, null, 2)); return 0; }
+  console.log(`mkdir\t${result.folder.id}\t${result.folder.path || name}`);
+  return 0;
+}
+
+async function filesMv(c, rest, flags) {
+  const usage = 'usage: orbit files mv <folder-or-file-id> [--to <folder-id|path>] [--name <new-name>] [--json]';
+  const id = rest[0];
+  if (!id || !/^(fld|file)_/.test(id)) fail(usage, 2);
+  const to = textFlag(flags, 'to', 'files mv');
+  const name = textFlag(flags, 'name', 'files mv');
+  if (!to && !name) fail(usage, 2);
+  let parentId;
+  if (to) {
+    if (to === 'root') parentId = null;
+    else {
+      const parent = await resolveFilesRef(c, to, 'folder');
+      if (parent.kind !== 'folder') fail(`not a folder: ${to}`, 2);
+      parentId = parent.id;
+    }
+  }
+  let result;
+  if (id.startsWith('fld_')) {
+    const body = {};
+    if (name) body.name = name;
+    if (to) body.parent_id = parentId;
+    result = await c.send('PATCH', `/folders/${encodeURIComponent(id)}`, { body });
+  } else {
+    const body = {};
+    if (name) body.filename = name;
+    if (to) body.folder_id = parentId;
+    result = await c.send('PATCH', `/files/${encodeURIComponent(id)}`, { body });
+  }
+  if (flags.json) { console.log(JSON.stringify(result, null, 2)); return 0; }
+  const moved = result.folder || result.file || {};
+  console.log(`moved\t${moved.id || id}\t${moved.path || ''}`);
+  return 0;
+}
+
+async function filesRm(c, rest, flags) {
+  const usage = 'usage: orbit files rm <folder-or-file-id> [--folder] [--recursive] [--yes] [--json]';
+  const id = rest[0];
+  if (!id || !/^(fld|file)_/.test(id)) fail(usage, 2);
+  const isFolder = flags.folder === true || id.startsWith('fld_');
+  let result;
+  if (isFolder) {
+    if (!flags.yes) fail('files rm: deleting a folder needs --yes (soft delete, restorable for 30 days)', 2);
+    result = await c.send('DELETE', `/folders/${encodeURIComponent(id)}`, { query: { recursive: flags.recursive ? 1 : undefined } });
+  } else {
+    result = await c.send('DELETE', `/files/${encodeURIComponent(id)}`);
+  }
+  if (flags.json) { console.log(JSON.stringify(result, null, 2)); return 0; }
+  if (isFolder) console.log(`deleted\t${result.deleted_files ?? '?'} files\t${result.deleted_folders ?? '?'} folders`);
+  else console.log(`deleted\t${result.id || id}`);
+  return 0;
+}
+
+async function filesDownload(c, rest, flags) {
+  const usage = 'usage: orbit files download <file-id|path> [<dest>] [--version <version-id>] [--json]';
+  if (!rest[0]) fail(usage, 2);
+  const r = await resolveFilesRef(c, rest[0], 'file');
+  if (r.kind !== 'file') fail(`not a file: ${rest[0]}`, 2);
+  const file = r.file || (await c.send('GET', `/files/${encodeURIComponent(r.id)}`)).file;
+  const dest = resolvePath(rest[1] || basename(file.filename || r.id));
+  if (existsSync(dest) && statSync(dest).isDirectory()) fail(`files download: ${dest} is a directory; pass a file path`, 2);
+  const pinned = textFlag(flags, 'version', 'files download');
+  const versionId = pinned || file.current_version_id;
+  const got = await c.send('GET', `/files/${encodeURIComponent(r.id)}/content`, {
+    query: { version: versionId, download: 1 }, binary: true,
+  });
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, got.bytes);
+  const hash = sha256Hex(got.bytes);
+  if (flags.json) {
+    console.log(JSON.stringify({ path: dest, file_id: r.id, version_id: versionId, sha256: hash, size: got.bytes.length }, null, 2));
+    return 0;
+  }
+  console.log(`${dest}\t${hash}`);
+  return 0;
+}
+
+async function filesRevisions(c, rest, flags) {
+  const usage = 'usage: orbit files revisions <file-id|path> [--limit N] [--offset N] [--json]';
+  if (!rest[0]) fail(usage, 2);
+  const r = await resolveFilesRef(c, rest[0], 'file');
+  if (r.kind !== 'file') fail(`not a file: ${rest[0]}`, 2);
+  const data = await c.send('GET', `/files/${encodeURIComponent(r.id)}/revisions`, {
+    query: { limit: textFlag(flags, 'limit', 'files revisions'), offset: textFlag(flags, 'offset', 'files revisions') },
+  });
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  for (const v of data.revisions || []) {
+    console.log([`V${v.version}`, v.source || '-', v.actor || '-', v.size, v.content_hash, v.created_at, v.id].join('\t'));
+  }
+  return 0;
+}
+
+async function filesResolve(c, rest, flags) {
+  const usage = 'usage: orbit files resolve <ref> [--kind folder|file] [--json]';
+  const ref = rest[0];
+  if (!ref) fail(usage, 2);
+  const kind = textFlag(flags, 'kind', 'files resolve');
+  if (kind && !['folder', 'file', 'any'].includes(kind)) fail('files resolve: --kind must be folder or file', 2);
+  let data;
+  try {
+    data = await c.send('GET', '/files/resolve', { query: { ref, kind: kind === 'any' ? undefined : kind } });
+  } catch (e) {
+    if (e.code === 'ambiguous') {
+      if (flags.json) console.log(JSON.stringify(e.data, null, 2));
+      const lines = (e.data?.candidates || []).map((x) => `${x.kind}\t${x.id}\t${x.path}`).join('\n');
+      fail(`ambiguous — "${ref}" matches more than one entry; use an id or a full path:\n${lines}`, 1);
+    }
+    throw e;
+  }
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  if (data.kind === 'folder') {
+    console.log(`folder\t${data.id}\t${data.path || ''}\tfiles=${data.folder?.file_count ?? 0}\tfolders=${data.folder?.folder_count ?? 0}`);
+  } else {
+    console.log(`file\t${data.id}\t${data.path || ''}\tV${data.file?.current_version ?? ''}\t${data.file?.content_hash || ''}`);
+  }
+  return 0;
+}
+
+async function filesZip(c, rest, flags) {
+  const usage = 'usage: orbit files zip <folder-id|path> <dest.zip>';
+  const ref = rest[0];
+  const destArg = rest[1];
+  if (!ref || !destArg) fail(usage, 2);
+  const r = await resolveFilesRef(c, ref, 'folder');
+  if (r.kind !== 'folder') fail(`not a folder: ${ref}`, 2);
+  const dest = resolvePath(destArg);
+  const got = await c.send('GET', `/folders/${encodeURIComponent(r.id)}/zip`, { binary: true });
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, got.bytes);
+  const hash = sha256Hex(got.bytes);
+  if (flags.json) {
+    console.log(JSON.stringify({ path: dest, folder_id: r.id, sha256: hash, size: got.bytes.length }, null, 2));
+    return 0;
+  }
+  console.log(`${dest}\t${hash}\t${got.bytes.length}B`);
+  return 0;
+}
+
+async function runFiles(c, cmd, rest, flags) {
+  if (!cmd) fail(FILES_USAGE, 2);
+  const table = {
+    ls: filesLs, list: filesLs, get: filesGet, tree: filesGet, pull: filesPull,
+    read: filesRead, cat: filesRead, show: filesShow, stat: filesShow,
+    push: filesPush, upload: filesPush, 'push-dir': filesPushDir,
+    mkdir: filesMkdir, mv: filesMv, move: filesMv, rm: filesRm, delete: filesRm,
+    download: filesDownload, revisions: filesRevisions, revs: filesRevisions,
+    resolve: filesResolve, zip: filesZip,
+  };
+  const handler = table[cmd];
+  if (!handler) fail(`unknown files command: ${cmd}\n${FILES_USAGE}`, 2);
+  return handler(c, rest, flags);
+}
+
 async function main() {
   const { _, flags, unknown } = parse(process.argv.slice(2));
   // Help is resolved before config loading, client construction, payload building, or any
@@ -386,9 +1013,56 @@ async function main() {
 
   const c = new Client(cfg);
 
+  if (group === 'files') {
+    try {
+      return await runFiles(c, cmd, rest, flags);
+    } catch (e) {
+      filesError(e, flags);
+    }
+  }
+
   if (group === 'resolve') {
-    const usage = 'usage: orbit resolve <id>  (any copied Orbit id: object uuid, work_… , inbox item, artifact slug)';
+    const usage = 'usage: orbit resolve <id>  (any copied Orbit id: object uuid, fld_…, file_…, work_… , inbox item, artifact slug)';
     const id = requiredId(cmd, usage);
+    // A copied folder or file id is resolved against the files API first: that is the
+    // read an agent needs (path, child counts, current version + hash), not a generic
+    // object row.
+    if (id.startsWith('fld_') || id.startsWith('file_')) {
+      let resolved;
+      try {
+        if (id.startsWith('fld_')) {
+          const got = await c.get(`/folders/${encodeURIComponent(id)}`);
+          const f = got.folder;
+          resolved = {
+            kind: 'folder', id: f.id, name: f.name, path: f.path,
+            file_count: f.file_count, folder_count: f.folder_count,
+            folder: f, path_segments: got.path || [],
+          };
+        } else {
+          const got = await c.get(`/files/${encodeURIComponent(id)}`);
+          const f = got.file;
+          resolved = {
+            kind: 'file', id: f.id, filename: f.filename, path: f.path, mime: f.mime,
+            file_kind: f.file_kind, text: f.text, size: f.size,
+            current_version_id: f.current_version_id, current_version: f.current_version,
+            content_hash: f.content_hash, etag: f.etag, file: f,
+          };
+        }
+      } catch (e) {
+        if (e.status === 404) fail(`no object "${id}" in this workspace. Check the id, and that the token belongs to the workspace that owns it.`, 5);
+        if (e.status === 403) fail(`"${id}" exists but is not readable with this credential (${e.code || 'forbidden'}).`, 1);
+        fail(e.code ? `${e.code} — ${e.message}` : e.message, 1);
+      }
+      if (flags.json) { console.log(JSON.stringify(resolved, null, 2)); return 0; }
+      if (resolved.kind === 'folder') {
+        console.log(`folder\t${resolved.id}\t${resolved.name}\t${resolved.path}`);
+        console.log(`contents\tfiles=${resolved.file_count}\tfolders=${resolved.folder_count}`);
+      } else {
+        console.log(`file\t${resolved.id}\t${resolved.path}\t${resolved.mime}\tV${resolved.current_version ?? ''}`);
+        console.log(`hash\t${resolved.content_hash}\tversion=${resolved.current_version_id}`);
+      }
+      return 0;
+    }
     let object;
     try {
       object = (await c.get(`/objects/${encodeURIComponent(id)}`)).object;
