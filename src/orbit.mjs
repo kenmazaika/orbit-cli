@@ -144,7 +144,7 @@ function printHelp() {
   console.log(`orbit ${VERSION}\n\n` +
     '  orbit login --url <base> --token <token>\n  orbit status | config show\n' +
     '  orbit resolve <id>   (any copied Orbit id → object, revision, Work context)\n' +
-    '  orbit files ls|get|pull|read|show|push|mkdir|mv|rm|download|revisions|resolve|zip|push-dir' + String.fromCharCode(10) +
+    '  orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|resolve|zip' + String.fromCharCode(10) +
     '  orbit object create|get|list|update|revisions|relations\n' +
     '  orbit artifact create|show|revisions|revise|feedback\n' +
     '  orbit dispatch publish <file>|list|show|revise|archive\n' +
@@ -380,7 +380,7 @@ function dispatchInput(flags, fileArg) {
 // Exit codes here are part of the agent contract: 0 ok, 1 error, 2 usage, 3 auth,
 // 4 conflict / precondition_required, 5 not_found.
 
-const FILES_USAGE = 'usage: orbit files ls|get|pull|read|show|push|push-dir|mkdir|mv|rm|download|revisions|resolve|zip';
+const FILES_USAGE = 'usage: orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|resolve|zip';
 const TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.json']);
 const MIME_BY_EXT = {
   '.md': 'text/markdown', '.markdown': 'text/markdown', '.txt': 'text/plain', '.csv': 'text/csv',
