@@ -1304,7 +1304,7 @@ async function runFiles(c, cmd, rest, flags) {
     push: filesPush, upload: filesPush, 'push-dir': filesPushDir,
     mkdir: filesMkdir, mv: filesMv, move: filesMv, rm: filesRm, delete: filesRm,
     download: filesDownload, revisions: filesRevisions, revs: filesRevisions,
-    resolve: filesResolve, zip: filesZip, durable: filesDurable,
+    resolve: filesResolve, zip: filesZip, rehydrate: filesRehydrate, durable: filesDurable,
   };
   const handler = table[cmd];
   if (!handler) fail(`unknown files command: ${cmd}\n${FILES_USAGE}`, 2);
