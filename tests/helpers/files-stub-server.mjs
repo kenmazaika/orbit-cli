@@ -395,7 +395,14 @@ const server = createServer(async (req, res) => {
     };
     const { version, file: after } = addVersion(f, bytes, { mime, source: 'upload', text });
     files.set(f.id, after);
-    return json(res, 201, { file: fileView(after), version: versionView(version), ...(workSession ? { work_session_id: workSession } : {}) });
+    // C05B upload-time disclosure: pending-transfer terms (temp binaries only).
+    const pending = {
+      pending_expires_at: text ? null : new Date(Date.parse(NOW) + 30 * 86400 * 1000).toISOString(),
+      max_days: 30,
+      warn_days: 7,
+      policy: 'Orbit Files keeps a file until your agent saves a confirmed local copy. If no agent confirms it within 30 days, the file is removed. Connect your agent, or download the file to keep it.',
+    };
+    return json(res, 201, { file: fileView(after), version: versionView(version), ...(workSession ? { work_session_id: workSession } : {}), pending });
   }
 
   const fileOne = route.match(/^\/files\/([^/]+)$/);

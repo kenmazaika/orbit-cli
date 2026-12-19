@@ -1032,6 +1032,17 @@ async function filesPush(c, rest, flags) {
     return 0;
   }
   console.log(`${action}\t${file.id}\t${file.path || name}\tV${version.version ?? ''}${result.duplicate ? '\tunchanged' : ''}`);
+  // Upload-time disclosure (C05B): a temporary transfer stays in Orbit only until the
+  // agent saves a confirmed local copy; with no agent confirming it within the max
+  // retention window it is removed.
+  const pending = result.pending;
+  if (pending && pending.policy) {
+    if (pending.pending_expires_at) {
+      console.log(`retention\tpending transfer — removed ${pending.pending_expires_at} unless your agent confirms a local copy (reconnect the agent or download the file)`);
+    } else {
+      console.log(`retention\t${pending.policy}`);
+    }
+  }
   return 0;
 }
 

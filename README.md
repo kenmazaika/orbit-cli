@@ -176,6 +176,15 @@ orbit files push ./brief/notes.md fld_0123456789abcdef --update --json  # prints
   updates when `--replace <file-id>` or `--update` is given. `--update` finds the `.orbit/manifest.json`
   above the local file and sends its `file_id` + `version_id` as the precondition. Text updates go to
   `PUT /files/:id/markdown`; other kinds go to `PUT /files/:id/content` with `?base_version_id=`.
+- **Pending-transfer retention (disclosed at upload):** a newly pushed temporary file is a *pending
+  transfer* until an agent confirms a durable local copy (the bridge's files tick does this automatically
+  when it is connected). The upload response and `orbit files push` state the terms:
+  `pending_expires_at`, `max_days` (default 30) and the policy — *"Orbit Files keeps a file until your
+  agent saves a confirmed local copy. If no agent confirms it within 30 days, the file is removed.
+  Connect your agent, or download the file to keep it."* Before removal Orbit posts an Inbox warning
+  naming the file, the removal date and both remedies (reconnect the agent / download it). Authored
+  documents, artifact attachments, Work-pinned files and files referenced by a document are exempt; the
+  server's `ORBIT_FILES_PENDING_MAX_DAYS` / `ORBIT_FILES_PENDING_WARN_DAYS` control the windows.
   Passing `--base <fver_…>` pins the version explicitly. A stale or missing precondition exits **4** with
   the current version id and hash (and the JSON error body with `--json`); the local file is left alone.
 - **`--work-session <work-id>`** links the pushed file to a Work session: the server records it as one of

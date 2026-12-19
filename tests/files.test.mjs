@@ -218,7 +218,10 @@ test('files push creates a text file through the JSON endpoint and a binary file
 
   const r = run(s.cfg, ['files', 'push', md, FOLDER]);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out.trim(), /^created\tfile_[0-9a-f]{16}\t\/Timely Rain\/brief\.md\tV1$/);
+  const lines = r.out.trim().split('\n');
+  assert.match(lines[0], /^created\tfile_[0-9a-f]{16}\t\/Timely Rain\/brief\.md\tV1$/);
+  // C05B upload-time disclosure: authored text has no pending deadline; the policy is shown.
+  assert.match(lines[1], /^retention\tOrbit Files keeps a file until your agent saves a confirmed local copy/);
   const created = s.requests().find((q) => q.method === 'POST' && q.url === '/api/v1/files');
   assert.match(created.contentType, /application\/json/);
   assert.equal(created.body.folder_id, FOLDER);
@@ -233,6 +236,10 @@ test('files push creates a text file through the JSON endpoint and a binary file
   const body = JSON.parse(up.out);
   assert.equal(body.file.filename, 'screenshot.png');
   assert.equal(body.file.size, bytes.length);
+  // The upload response carries the pending terms; --json echoes them.
+  assert.equal(body.pending.max_days, 30);
+  assert.ok(body.pending.pending_expires_at);
+  assert.match(body.pending.policy, /until your agent saves a confirmed local copy/);
   const multipart = s.requests().filter((q) => q.method === 'POST' && q.url === '/api/v1/files').pop();
   assert.match(multipart.contentType, /multipart\/form-data/);
   assert.equal(multipart.body.folder_id, FOLDER);
@@ -519,3 +526,14 @@ test('files rehydrate restores an expired file under the same id; push --replace
     assert.match(bad.err, /--replace/);
   }, seed);
 });
+test('files push discloses the pending-transfer policy for a binary and the retention deadline (C05B)', () => withStack(async (s) => {
+  const work = dir('push-pending');
+  const png = join(work, 'scan.png');
+  writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x09, 0x08, 0x07]));
+  const r = run(s.cfg, ['files', 'push', png, FOLDER, '--name', 'scan.png']);
+  assert.equal(r.code, 0, r.err);
+  const lines = r.out.trim().split('\n');
+  assert.match(lines[0], /^created\tfile_[0-9a-f]{16}\t\/Timely Rain\/scan\.png\tV1$/);
+  assert.match(lines[1], /^retention\tpending transfer — removed .+ unless your agent confirms a local copy \(reconnect the agent or download the file\)$/);
+  assert.match(lines[1], /removed 2027-01-17T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
+}));
