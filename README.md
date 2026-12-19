@@ -67,10 +67,21 @@ orbit artifact feedback <id> --text "tighten the intro"
 # Inbox (messages and decision cards)
 orbit inbox send --title "Review this" --body-file ./note.md
 orbit inbox send --title "Which approach?" --actions "Option A" --actions "Option B" --actions "Something else"
+orbit inbox send --title "Sprint complete" --text "The report is ready." \
+  --ref file:file_0123456789abcdef="View sprint report" --ref folder:fld_0123456789abcdef
+orbit inbox update <id> --ref artifact:posts="Read the post"   # replace refs; --clear-refs to remove
 orbit inbox list [--status open|closed] [--json]
 orbit inbox show <id> --json
 orbit inbox respond <id> --choice "Option A" [--text "why"]
 orbit inbox close <id>
+
+# The Inbox → Files notification workflow
+orbit files push ./sprint-report.pdf fld_0123456789abcdef --json     # 1. upload; read the file id
+orbit inbox send --title "Sprint complete" --text "The report is ready." \
+  --ref file:file_0123456789abcdef="View sprint report"              # 2. notify with the file linked
+# The person taps the link -> read-only viewer + Download; gone/expired targets show a clear state.
+# --ref <kind>:<id>[=<label>] is repeatable (max 10). kind = file | folder | artifact | work;
+# the server validates the id belongs to this workspace (unknown/foreign -> invalid_ref, exit 1).
 
 # Articles (private Orbit documents, not a public blog)
 orbit article create --title "Draft"
@@ -126,7 +137,11 @@ habits are preferences, not policy.
 - Do not create a dispatch for every answer: most ad hoc questions and research requests get
   their answer directly in the conversation.
 - An Inbox item is short — say what it is and why it matters, and link to the underlying file
-  or artifact instead of duplicating a long report inside it.
+  or artifact instead of duplicating a long report inside it. When a file is ready, upload it to
+  Files and send one Inbox notification that links it with `--ref`:
+  `orbit inbox send --title "Sprint complete" --text "The report is ready." --ref file:file_…="View sprint report"`.
+  `--ref <kind>:<id>[=<label>]` is repeatable (max 10; kind `file`, `folder`, `artifact`, `work`);
+  the person opens it read-only in Orbit and can download it — never paste a raw frontend URL.
 - Use Files for the supporting material, not a new artifact or dispatch per attachment.
 
 ## Folders and files

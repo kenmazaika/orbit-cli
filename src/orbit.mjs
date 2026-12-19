@@ -149,7 +149,7 @@ function printHelp() {
     '  orbit artifact create|show|revisions|revise|feedback\n' +
     '  orbit dispatch publish <file>|list|show|revise|archive\n' +
     '  orbit article ...  (compatibility alias for dispatch)\n' +
-    '  orbit inbox send|list|show|respond|close|submit\n' +
+    '  orbit inbox send|list|show|respond|close|submit   (--ref kind:id[=label] on send/update)\n' +
     '  orbit work list|show <id>\n' +
     '  orbit actions pending|claim|progress|complete|fail\n' +
     '  orbit eval status|batch|item|pair|resume|splits|pending|completed|label|export\n' +
@@ -191,6 +191,30 @@ function requiredFlag(flags, key, what) {
   return value;
 }
 
+function parseRefFlags(flags, what = 'inbox send') {
+  const raw = repeatedFlag(flags, 'ref', what);
+  if (!raw.length) return undefined;
+  if (raw.length > 10) fail(`${what}: --ref accepts at most 10 references`, 2);
+  const kinds = ['file', 'folder', 'artifact', 'work'];
+  const out = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !entry.trim()) fail(`${what}: --ref must be <kind>:<id>[=<label>]`, 2);
+    const eq = entry.indexOf('=');
+    const spec = eq === -1 ? entry : entry.slice(0, eq);
+    const label = eq === -1 ? '' : entry.slice(eq + 1).trim();
+    const colon = spec.indexOf(':');
+    if (colon === -1) fail(`${what}: --ref must be <kind>:<id>[=<label>]`, 2);
+    const kind = spec.slice(0, colon).trim().toLowerCase();
+    const id = spec.slice(colon + 1).trim();
+    if (!kinds.includes(kind)) fail(`${what}: --ref kind must be file, folder, artifact or work`, 2);
+    if (!id || id.length > 64 || !/^[A-Za-z0-9_:-]+$/.test(id)) fail(`${what}: --ref id is invalid`, 2);
+    if (kind === 'file' && !id.startsWith('file_')) fail(`${what}: --ref file needs a file_… id`, 2);
+    if (kind === 'folder' && !id.startsWith('fld_')) fail(`${what}: --ref folder needs a fld_… id`, 2);
+    out.push({ kind, id, ...(label ? { label } : {}) });
+  }
+  return out;
+}
+
 function repeatedFlag(flags, key, what) {
   if (flags[key] === true) fail(`${what}: --${key} needs a value`, 2);
   return repeated(flags, key);
@@ -207,6 +231,14 @@ function print(data, flags) {
     return;
   }
   if (data?.item) return print(data.item, flags);
+  if (data && typeof data === 'object' && typeof data.id === 'string' &&
+      Array.isArray(data.refs) && (data.title !== undefined || data.status !== undefined)) {
+    console.log(`${data.id}\t${data.status || ''}\t${data.title || ''}`);
+    for (const r of data.refs) {
+      console.log(`  ref\t${r.kind}\t${r.id}\t${r.state}\t${r.label || ''}${r.route ? `\t${r.route}` : ''}`);
+    }
+    return;
+  }
   if (data?.items) return print(data.items, flags);
   if (data?.work) { for (const w of data.work) console.log(`${w.id}\t${w.state}\t${w.mode || 'guided'}\t${w.title}`); return; }
   if (data?.active && data?.outbox) {
@@ -1257,10 +1289,11 @@ async function main() {
 
   if (group === 'inbox') {
     if (cmd === 'send') {
-      const usage = 'usage: orbit inbox send --title <title> [--text <body>|--file <path>|--stdin] [--type message|decision] [--actions a,b] [--instruction <text>] [--details json]';
+      const usage = 'usage: orbit inbox send --title <title> [--text <body>|--file <path>|--stdin] [--type message|decision] [--actions a,b] [--instruction <text>] [--details json] [--ref kind:id[=label] ...]';
       const title = textFlag(flags, 'title', 'inbox send');
       if (flags.type !== undefined && (typeof flags.type !== 'string' || !flags.type.trim())) fail('inbox send --type must be message or decision', 2);
       const actions = [...repeatedFlag(flags, 'actions', 'inbox send'), ...repeatedFlag(flags, 'options', 'inbox send')];
+      const refs = parseRefFlags(flags, 'inbox send');
       const type = (typeof flags.type === 'string' && flags.type.trim()) || (actions.length || flags.instruction ? 'decision' : 'message');
       if (!['message', 'decision'].includes(type)) fail('inbox send --type must be message or decision', 2);
       let details;
@@ -1269,15 +1302,29 @@ async function main() {
         try { details = JSON.parse(flags.details); } catch { fail('inbox send --details must be JSON', 2); }
       }
       const body = readContent(flags, { what: 'inbox message', required: false });
-      // An item with no title, no body, no choices and no instruction is not an item.
-      // Choices/instruction/details alone are a real decision request, so allow those.
-      if (!title && !body.trim() && !actions.length && flags.instruction === undefined && details === undefined) fail(usage, 2);
+      // A ref-only item is a real notification (e.g. "here is the report"), so it
+      // passes the empty guard. `[]` is never sent when no --ref was given.
+      if (!title && !body.trim() && !actions.length && flags.instruction === undefined && details === undefined && !refs) fail(usage, 2);
       print(await c.post('/inbox', {
         type, title: title || body.slice(0, 80) || '(untitled)', body,
         summary: textFlag(flags, 'summary', 'inbox send'), details,
         choices: actions, instruction: flags.instruction === true ? '' : flags.instruction,
         externalId: textFlag(flags, 'id', 'inbox send'), source: textFlag(flags, 'source', 'inbox send') || 'cli',
+        ...(refs ? { refs } : {}),
       }), flags); return 0;
+    }
+    if (cmd === 'update') {
+      const usage = 'usage: orbit inbox update <id> [--title t] [--text body] [--summary s] [--ref kind:id[=label] ...] [--clear-refs]';
+      const id = requiredId(rest[0], usage);
+      const refs = parseRefFlags(flags, 'inbox update');
+      const body = {};
+      if (flags.title !== undefined) body.title = textFlag(flags, 'title', 'inbox update');
+      if (flags.summary !== undefined) body.summary = textFlag(flags, 'summary', 'inbox update');
+      if (flags.text !== undefined || flags.file !== undefined || flags.stdin) body.body = readContent(flags, { what: 'inbox body', required: false });
+      if (flags['clear-refs']) body.refs = [];
+      else if (refs) body.refs = refs;
+      if (!Object.keys(body).length) fail(usage, 2);
+      print(await c.patch(`/inbox/${encodeURIComponent(id)}`, body), flags); return 0;
     }
     if (cmd === 'list') { print(await c.get('/inbox', { query: { scope: flags.scope || flags.status || 'all' } }), flags); return 0; }
     if (cmd === 'show') { print(await c.get(`/inbox/${encodeURIComponent(rest[0])}`), flags); return 0; }
