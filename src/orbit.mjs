@@ -154,7 +154,12 @@ function printHelp() {
     '  orbit actions pending|claim|progress|complete|fail\n' +
     '  orbit eval status|batch|item|pair|resume|splits|pending|completed|label|export\n' +
     '  orbit watch [--object <id>] [--interval 2]\n' +
-    '  orbit bridge run|status\n\nFlags: --json  --file  --stdin  --text');
+    '  orbit bridge run|status\n\n' +
+    'Where it goes: answer in chat unless the person asks for another surface. Dispatch = substantial\n' +
+    '  async reading; Inbox = needs attention (short, link to the material); Artifact = evolving\n' +
+    '  document; Work = exploration, planning, execution; Files = transfer, staging, reuse.\n' +
+    '  Lightest mechanism wins; one result, one object; personal delivery habits are not policy.\n\n' +
+    'Flags: --json  --file  --stdin  --text');
 }
 
 // Positional ids and value flags are validated before any body is built or any request is
