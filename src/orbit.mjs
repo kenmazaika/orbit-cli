@@ -144,7 +144,7 @@ function printHelp() {
   console.log(`orbit ${VERSION}\n\n` +
     '  orbit login --url <base> --token <token>\n  orbit status | config show\n' +
     '  orbit resolve <id>   (any copied Orbit id → object, revision, Work context)\n' +
-    '  orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|resolve|zip' + String.fromCharCode(10) +
+    '  orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|rehydrate|resolve|zip' + String.fromCharCode(10) +
     '  orbit object create|get|list|update|revisions|relations\n' +
     '  orbit artifact create|show|revisions|revise|feedback\n' +
     '  orbit dispatch publish <file>|list|show|revise|archive\n' +
@@ -417,7 +417,7 @@ function dispatchInput(flags, fileArg) {
 // Exit codes here are part of the agent contract: 0 ok, 1 error, 2 usage, 3 auth,
 // 4 conflict / precondition_required, 5 not_found.
 
-const FILES_USAGE = 'usage: orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|resolve|zip';
+const FILES_USAGE = 'usage: orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|rehydrate|resolve|zip';
 const TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.json']);
 const MIME_BY_EXT = {
   '.md': 'text/markdown', '.markdown': 'text/markdown', '.txt': 'text/plain', '.csv': 'text/csv',
@@ -706,17 +706,30 @@ async function filesShow(c, rest, flags) {
   console.log(`size\t${f.size}`);
   console.log(`version\tV${f.current_version ?? ''}\t${f.current_version_id || ''}`);
   console.log(`hash\t${f.content_hash}`);
+  if (f.retention_class) {
+    console.log(`retention\t${f.retention_class}\t${f.retention_state || 'active'}${f.expires_at ? `\t${f.expires_at}` : ''}\tavailable=${f.content_available !== false}`);
+  }
   console.log(`updated\t${f.updated_at}`);
   return 0;
 }
 
-async function pushFile(c, { localPath, bytes, name, folderRef, folderId, replaceId, baseVersion, workSession }) {
+async function pushFile(c, { localPath, bytes, name, folderRef, folderId, replaceId, baseVersion, workSession, rehydrate }) {
   const text = isTextSource(name, bytes);
   const mime = mimeFor(name);
   // A Work session is named so the upload is recorded as one of the session's
   // outputs (D4). Absent a value nothing changes: the file is a plain upload.
   const link = workSession ? { work_session_id: workSession } : {};
   if (replaceId) {
+    // Local-first (ARCHITECTURE §6): an expired file keeps its id + metadata; putting
+    // a new binary back is an explicit rehydration (only valid while expired).
+    if (rehydrate) {
+      const form = new FormData();
+      if (workSession) form.set('work_session_id', workSession);
+      form.set('file', new Blob([bytes], { type: mime }), name);
+      return { action: 'rehydrated', result: await c.send('POST', `/files/${encodeURIComponent(replaceId)}/rehydrate`, {
+        form, query: { source: 'agent' },
+      }) };
+    }
     if (text) {
       const body = { content: bytes.toString('utf8'), source: 'agent', ...link };
       if (baseVersion) body.base_version_id = baseVersion;
@@ -747,7 +760,7 @@ async function pushFile(c, { localPath, bytes, name, folderRef, folderId, replac
 }
 
 async function filesPush(c, rest, flags) {
-  const usage = 'usage: orbit files push <local-path> <folder-id|path> [--name <filename>] [--replace <file-id>] [--base <version-id>] [--update] [--work-session <work-id>] [--json]';
+  const usage = 'usage: orbit files push <local-path> <folder-id|path> [--name <filename>] [--replace <file-id>] [--base <version-id>] [--update] [--rehydrate] [--work-session <work-id>] [--json]';
   const localPath = rest[0];
   const folderRef = rest[1];
   if (!localPath) fail(usage, 2);
@@ -759,6 +772,8 @@ async function filesPush(c, rest, flags) {
   let replaceId = textFlag(flags, 'replace', 'files push');
   let baseVersion = textFlag(flags, 'base', 'files push');
   const workSession = workSessionId(flags);
+  const rehydrate = Boolean(flags.rehydrate);
+  if (rehydrate && !replaceId) fail(`files push --rehydrate needs --replace <file-id> (or use: orbit files rehydrate <file-id> <local-path>)`, 2);
 
   if (!replaceId && flags.update) {
     // `--update` continues from the manifest a `pull` wrote next to the file.
@@ -775,11 +790,44 @@ async function filesPush(c, rest, flags) {
   }
   if (!replaceId && !folderRef) fail(usage, 2);
 
-  const { action, result } = await pushFile(c, { localPath, bytes, name, folderRef, replaceId, baseVersion, workSession });
+  const { action, result } = await pushFile(c, { localPath, bytes, name, folderRef, replaceId, baseVersion, workSession, rehydrate });
   if (flags.json) { console.log(JSON.stringify(result, null, 2)); return 0; }
   const file = result.file || {};
   const version = result.version || {};
+  if (action === 'rehydrated') {
+    console.log(`rehydrated\t${file.id}\t${file.path || name}\tV${version.version ?? ''}\texpires ${file.expires_at || 'never'}`);
+    return 0;
+  }
   console.log(`${action}\t${file.id}\t${file.path || name}\tV${version.version ?? ''}${result.duplicate ? '\tunchanged' : ''}`);
+  return 0;
+}
+
+// `orbit files rehydrate <file-id|path> <local-path>` — Local-first (ARCHITECTURE §6):
+// an expired file keeps its id, folder and metadata; re-uploading the local copy
+// reattaches a fresh binary to that same file so old Inbox links work again.
+async function filesRehydrate(c, rest, flags) {
+  const usage = 'usage: orbit files rehydrate <file-id|path> <local-path> [--work-session <work-id>] [--json]';
+  const targetRef = rest[0];
+  const localPath = rest[1];
+  if (!targetRef || !localPath) fail(usage, 2);
+  const r = await resolveFilesRef(c, targetRef, 'file');
+  if (r.kind !== 'file') fail(`not a file: ${targetRef}`, 2);
+  let bytes;
+  try { bytes = readFileSync(localPath); }
+  catch (e) { fail(`files rehydrate: cannot read ${localPath} (${e.code || e.message})`, 2); }
+  if (!bytes.length) fail(`files rehydrate: ${localPath} is empty`, 2);
+  const name = textFlag(flags, 'name', 'files rehydrate') || basename(localPath);
+  const workSession = workSessionId(flags);
+  const form = new FormData();
+  if (workSession) form.set('work_session_id', workSession);
+  form.set('file', new Blob([bytes], { type: mimeFor(name) }), name);
+  const result = await c.send('POST', `/files/${encodeURIComponent(r.id)}/rehydrate`, {
+    form, query: { source: 'agent' },
+  });
+  if (flags.json) { console.log(JSON.stringify(result, null, 2)); return 0; }
+  const file = result.file || {};
+  const version = result.version || {};
+  console.log(`rehydrated\t${file.id}\t${file.path || name}\tV${version.version ?? ''}\texpires ${file.expires_at || 'never'}`);
   return 0;
 }
 
@@ -898,7 +946,7 @@ async function filesRm(c, rest, flags) {
   const isFolder = flags.folder === true || id.startsWith('fld_');
   let result;
   if (isFolder) {
-    if (!flags.yes) fail('files rm: deleting a folder needs --yes (soft delete, restorable for 30 days)', 2);
+    if (!flags.yes) fail('files rm: deleting a folder needs --yes (deletion is immediate and cannot be undone)', 2);
     result = await c.send('DELETE', `/folders/${encodeURIComponent(id)}`, { query: { recursive: flags.recursive ? 1 : undefined } });
   } else {
     result = await c.send('DELETE', `/files/${encodeURIComponent(id)}`);
@@ -1002,7 +1050,7 @@ async function runFiles(c, cmd, rest, flags) {
     push: filesPush, upload: filesPush, 'push-dir': filesPushDir,
     mkdir: filesMkdir, mv: filesMv, move: filesMv, rm: filesRm, delete: filesRm,
     download: filesDownload, revisions: filesRevisions, revs: filesRevisions,
-    resolve: filesResolve, zip: filesZip,
+    resolve: filesResolve, zip: filesZip, rehydrate: filesRehydrate,
   };
   const handler = table[cmd];
   if (!handler) fail(`unknown files command: ${cmd}\n${FILES_USAGE}`, 2);

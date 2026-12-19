@@ -45,6 +45,7 @@ orbit files mv <folder-or-file-id> [--to <folder-id|path>] [--name <new-name>]
 orbit files rm <folder-or-file-id> [--folder] [--recursive] [--yes]
 orbit files download <file-id|path> [<dest>] [--version <fver-id>]
 orbit files revisions <file-id|path> [--limit N]
+orbit files rehydrate <file-id|path> <local-path>      # explicit re-upload after expiry (same file id)
 orbit files resolve <ref> [--kind folder|file]
 orbit files zip <folder-id|path> <dest.zip>
 orbit files upload <local-path> <folder-id|path>      # alias for push (create)
@@ -184,6 +185,14 @@ orbit files push ./brief/notes.md fld_0123456789abcdef --update --json  # prints
   push in that turn links to it without the flag (`--work-session ''` opts out). Every write path carries
   it: the JSON body, the multipart form, `PUT /files/:id/markdown` and `PUT /files/:id/content`. An
   unknown id exits **5** with `work_not_found` and writes nothing.
+- **Expiry and re-upload (local-first)** — Orbit keeps a temporary file's metadata and stable
+  `file_id` after its binary expires (7 days of inactivity by default): `show` prints
+  `retention  temp  expired  <expires_at>  available=false` and `download`/`read` answer
+  `file_expired` (410). To put the local copy back under the same id — so existing Inbox links work
+  again — run `orbit files rehydrate <file-id|path> <local-path>` (or
+  `orbit files push <local-path> --replace <file-id> --rehydrate`). It posts multipart to
+  `POST /files/:id/rehydrate`, creates the next version with a fresh expiry, and refuses a file
+  that is not expired (`409 not_expired`, exit 1). Deleted files cannot be rehydrated (exit 5).
 - **Exit codes for scripts**: `0` ok · `1` error · `2` usage · `3` config/auth · `4` `conflict` /
   `precondition_required` (re-read and retry) · `5` `not_found` (bad id, foreign workspace, trashed).
 - **Fail closed**: an unknown id is `orbit: not_found — …` and exit 5. Never guess a similar name;

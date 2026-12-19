@@ -40,6 +40,11 @@ function fileView(f) {
     mime: f.mime, file_kind: f.file_kind, text: f.text, size: f.size,
     content_hash: f.content_hash, etag: `"${f.content_hash}"`,
     current_version_id: f.current_version_id, current_version: f.current_version,
+    // Local-first (ARCHITECTURE §6): metadata + stable id stay after expiry.
+    retention_class: f.retention_class || (f.text ? 'authored' : 'temp'),
+    expires_at: f.expires_at || null,
+    retention_state: f.expired ? 'expired' : 'active',
+    content_available: !f.expired,
     artifact_id: null, position: 0, created_at: f.created_at, updated_at: f.updated_at,
   };
 }
@@ -99,6 +104,9 @@ for (const f of seed.files || []) {
     mime: version.mime, file_kind: f.file_kind || 'text', text,
     size: bytes.length, content_hash: version.content_hash,
     current_version_id: vId, current_version: version.version,
+    retention_class: f.retention_class || (text ? 'authored' : 'temp'),
+    expires_at: f.expires_at ?? (text ? null : '2026-12-25T12:00:00.000Z'),
+    expired: Boolean(f.expired),
     created_at: NOW, updated_at: NOW,
     bytes, versions: [version],
   });
@@ -106,7 +114,8 @@ for (const f of seed.files || []) {
 
 function addVersion(f, bytes, { mime, source, baseVersionId, text }) {
   const hash = sha(bytes);
-  if (hash === f.content_hash) {
+  const wasExpired = Boolean(f.expired);
+  if (!wasExpired && hash === f.content_hash) {
     const cur = f.versions.find((v) => v.id === f.current_version_id);
     return { duplicate: true, version: cur, file: f };
   }
@@ -123,6 +132,12 @@ function addVersion(f, bytes, { mime, source, baseVersionId, text }) {
   f.size = bytes.length;
   if (mime) f.mime = mime;
   f.bytes = bytes;
+  if (wasExpired) {
+    // Rehydration: availability is back, same id, fresh temp expiry.
+    f.expired = false;
+    f.retention_class = 'temp';
+    f.expires_at = '2026-12-25T12:00:00.000Z';
+  }
   return { duplicate: false, version, file: f };
 }
 
@@ -382,6 +397,13 @@ const server = createServer(async (req, res) => {
     const f = files.get(id);
     if (!f) return err(res, 404, 'not_found');
     if (method === 'GET') {
+      if (f.expired) {
+        return json(res, 410, {
+          error: 'file_expired', state: 'expired', file_id: f.id, expires_at: f.expires_at || null,
+          can_reupload: true,
+          file: { id: f.id, filename: f.filename, size: f.size, mime: f.mime, retention_class: f.retention_class, expires_at: f.expires_at || null },
+        });
+      }
       const versionParam = url.searchParams.get('version');
       const version = versionParam ? f.versions.find((v) => v.id === versionParam) : f.versions.find((v) => v.id === f.current_version_id);
       if (!version) return err(res, 404, 'not_found');
@@ -407,6 +429,22 @@ const server = createServer(async (req, res) => {
       const { duplicate, version, file } = addVersion(f, raw, { mime, source: url.searchParams.get('source') || 'edit', baseVersionId: base, text: false });
       return json(res, 200, { file: fileView(file), version: versionView(version), duplicate });
     }
+  }
+
+  const fileRehydrate = route.match(/^\/files\/([^/]+)\/rehydrate$/);
+  if (fileRehydrate && method === 'POST') {
+    const f = files.get(decodeURIComponent(fileRehydrate[1]));
+    if (!f) return err(res, 404, 'not_found');
+    if (!f.expired) return err(res, 409, 'not_expired', { retention_state: 'active', content_available: true, current_version_id: f.current_version_id });
+    let form;
+    try { form = await new Response(raw, { headers: { 'content-type': contentType } }).formData(); }
+    catch { return err(res, 400, 'bad_request'); }
+    const part = form.get('file');
+    if (!part || typeof part === 'string') return err(res, 400, 'bad_request');
+    const bytes = Buffer.from(await part.arrayBuffer());
+    if (!bytes.length) return err(res, 400, 'empty_file');
+    const { version, file } = addVersion(f, bytes, { mime: part.type || f.mime, source: url.searchParams.get('source') || 'edit', baseVersionId: f.current_version_id, text: false });
+    return json(res, 200, { file: fileView(file), version: versionView(version), duplicate: false, rehydrated: true });
   }
 
   const fileMarkdown = route.match(/^\/files\/([^/]+)\/markdown$/);

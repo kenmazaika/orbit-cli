@@ -460,3 +460,62 @@ test('files zip streams the folder archive to a file', () => withStack(async (s)
   assert.equal(readFileSync(join(work, 'out.zip'), 'utf8'), 'PKZIP:Timely Rain');
   assert.match(r.out.trim(), /out\.zip\t[0-9a-f]{64}\t17B$/);
 }));
+
+test('files rehydrate restores an expired file under the same id; push --replace --rehydrate is the explicit alias', () => {
+  const EXPIRED_PDF = 'file_00000000000000f1';
+  const EXPIRED_PNG = 'file_00000000000000f2';
+  const seed = {
+    ...SEED,
+    files: [
+      ...SEED.files,
+      { id: EXPIRED_PDF, filename: 'report.pdf', folder_id: FOLDER, content: '%PDF-1.4 old report', mime: 'application/pdf', file_kind: 'pdf', text: false, version_id: 'fver_00000000000000f1', expired: true, retention_class: 'temp', expires_at: '2026-12-18T11:00:00.000Z' },
+      { id: EXPIRED_PNG, filename: 'shot.png', folder_id: FOLDER, content: 'PNGOLD', mime: 'image/png', file_kind: 'image', text: false, version_id: 'fver_00000000000000f2', expired: true, retention_class: 'temp', expires_at: '2026-12-18T11:00:00.000Z' },
+    ],
+  };
+  return withStack(async (s) => {
+    const work = dir('rehydrate');
+    // Metadata survives expiry: show reports the expired state; content is 410.
+    const meta = run(s.cfg, ['files', 'show', EXPIRED_PDF]);
+    assert.equal(meta.code, 0, meta.err);
+    assert.match(meta.out, /^retention\ttemp\texpired\t2026-12-18T11:00:00\.000Z\tavailable=false$/m);
+    const gone = run(s.cfg, ['files', 'download', EXPIRED_PDF], work);
+    assert.equal(gone.code, 1, gone.err);
+    assert.match(gone.err, /file_expired/);
+
+    // Explicit rehydrate by id: same file id, new version, fresh expiry.
+    const localPdf = join(work, 'report.pdf');
+    writeFileSync(localPdf, '%PDF-1.4 new report');
+    const r = run(s.cfg, ['files', 'rehydrate', EXPIRED_PDF, localPdf]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out.trim(), new RegExp(`^rehydrated\\t${EXPIRED_PDF}\\t/Timely Rain/report\\.pdf\\tV2\\texpires 2026-12-25T12:00:00\\.000Z$`));
+    const req = s.requests().find((q) => q.method === 'POST' && q.url.startsWith(`/api/v1/files/${EXPIRED_PDF}/rehydrate`));
+    assert.ok(req, 'POST /files/:id/rehydrate');
+    assert.match(req.contentType, /multipart\/form-data/);
+    assert.equal(req.body.file.size, Buffer.byteLength('%PDF-1.4 new report'));
+
+    const back = run(s.cfg, ['files', 'show', EXPIRED_PDF]);
+    assert.match(back.out, /^retention\ttemp\tactive\t2026-12-25T12:00:00\.000Z\tavailable=true$/m);
+    const dl = run(s.cfg, ['files', 'download', EXPIRED_PDF], dir('rehydrated-dl'));
+    assert.equal(dl.code, 0, dl.err);
+    assert.equal(readFileSync(join(dl.out.split('\t')[0]), 'utf8'), '%PDF-1.4 new report');
+
+    // Rehydrating an available file is refused (409 not_expired, exit 1).
+    const again = run(s.cfg, ['files', 'rehydrate', EXPIRED_PDF, localPdf]);
+    assert.equal(again.code, 1);
+    assert.match(again.err, /not_expired/);
+
+    // push --replace <id> --rehydrate sends the same multipart rehydrate request.
+    const localPng = join(work, 'shot.png');
+    writeFileSync(localPng, 'PNGNEW');
+    const pr = run(s.cfg, ['files', 'push', localPng, '--replace', EXPIRED_PNG, '--rehydrate']);
+    assert.equal(pr.code, 0, pr.err);
+    assert.match(pr.out.trim(), new RegExp(`^rehydrated\\t${EXPIRED_PNG}\\t/Timely Rain/shot\\.png\\tV2\\texpires `));
+    const req2 = s.requests().find((q) => q.method === 'POST' && q.url.startsWith(`/api/v1/files/${EXPIRED_PNG}/rehydrate`));
+    assert.ok(req2, 'push --rehydrate used the rehydrate endpoint');
+
+    // --rehydrate without --replace is a usage error (exit 2).
+    const bad = run(s.cfg, ['files', 'push', localPng, FOLDER, '--rehydrate']);
+    assert.equal(bad.code, 2);
+    assert.match(bad.err, /--replace/);
+  }, seed);
+});
