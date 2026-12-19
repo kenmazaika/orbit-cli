@@ -46,6 +46,8 @@ function fileView(f) {
     retention_state: f.expired ? 'expired' : 'active',
     content_available: !f.expired,
     artifact_id: null, position: 0, created_at: f.created_at, updated_at: f.updated_at,
+    state: f.state || 'active', durable: Boolean(f.durable),
+    ...(f.durable_at ? { durable_at: f.durable_at } : {}),
   };
 }
 
@@ -109,6 +111,9 @@ for (const f of seed.files || []) {
     expired: Boolean(f.expired),
     created_at: NOW, updated_at: NOW,
     bytes, versions: [version],
+    // Durable-retrieval test hooks: the next N content reads answer 202 rehydrating.
+    rehydratePolls: Number(f.rehydrate_polls || 0),
+    state: f.state, durable: f.durable, durable_at: f.durable_at,
   });
 }
 
@@ -316,6 +321,24 @@ const server = createServer(async (req, res) => {
   if (folderZip && method === 'GET') {
     const folder = folders.get(decodeURIComponent(folderZip[1]));
     if (!folder) return err(res, 404, 'not_found');
+    // Any file still rehydrating anywhere under this folder → 202 with the file ids.
+    const subFolderIds = new Set([folder.id]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const c of folders.values()) {
+        if (c.parent_id && subFolderIds.has(c.parent_id) && !subFolderIds.has(c.id)) {
+          subFolderIds.add(c.id); grew = true;
+        }
+      }
+    }
+    const pending = [...files.values()].filter((f) => subFolderIds.has(f.folder_id) && f.rehydratePolls > 0);
+    if (pending.length) {
+      return json(res, 202, {
+        error: 'rehydrating', state: 'rehydrating',
+        files: pending.map((f) => ({ file_id: f.id, state: 'rehydrating' })), retry_after_ms: 50,
+      }, { 'retry-after': '1' });
+    }
     const body = Buffer.from(`PKZIP:${folder.name}`);
     res.writeHead(200, { 'content-type': 'application/zip', 'content-length': String(body.length) });
     return res.end(body);
@@ -391,6 +414,26 @@ const server = createServer(async (req, res) => {
     if (method === 'DELETE') { files.delete(id); return json(res, 200, { ok: true, id }); }
   }
 
+  const fileContentStatus = route.match(/^\/files\/([^/]+)\/content-status$/);
+  if (fileContentStatus && method === 'GET') {
+    const f = files.get(decodeURIComponent(fileContentStatus[1]));
+    if (!f) return err(res, 404, 'not_found');
+    let state = 'active';
+    if (f.rehydratePolls > 0) {
+      f.rehydratePolls -= 1;
+      state = f.rehydratePolls > 0 ? 'rehydrating' : 'active';
+    }
+    if (f.state === 'deleted') state = 'deleted';
+    return json(res, 200, {
+      file_id: f.id, version_id: f.current_version_id, state,
+      content_available: state === 'active',
+      expires_at: f.expires_at || null,
+      durable: { attested: true, attested_at: NOW, bytes: f.size, sha256: f.content_hash },
+      job: f.rehydratePolls > 0 ? { id: 'fjob_stub', state: 'pending', attempts: 0 } : null,
+      retry_after_ms: 50, bridge_last_seen_at: NOW, unavailable_reason: null,
+    });
+  }
+
   const fileContent = route.match(/^\/files\/([^/]+)\/content$/);
   if (fileContent) {
     const id = decodeURIComponent(fileContent[1]);
@@ -407,6 +450,12 @@ const server = createServer(async (req, res) => {
       const versionParam = url.searchParams.get('version');
       const version = versionParam ? f.versions.find((v) => v.id === versionParam) : f.versions.find((v) => v.id === f.current_version_id);
       if (!version) return err(res, 404, 'not_found');
+      if (f.rehydratePolls > 0) {
+        return json(res, 202, {
+          error: 'rehydrating', state: 'rehydrating', file_id: f.id,
+          version_id: version.id, job_id: 'fjob_stub', retry_after_ms: 50,
+        }, { 'retry-after': '1' });
+      }
       let body;
       if (version.id === f.current_version_id) body = f.bytes;
       else if (version.content !== undefined) body = Buffer.from(version.content, 'utf8');

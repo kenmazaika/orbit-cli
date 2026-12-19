@@ -88,6 +88,15 @@ class Client {
     else if (body !== undefined && body !== null) { payload = JSON.stringify(body); if (!h['content-type']) h['content-type'] = 'application/json'; }
     const res = await fetch(url, { method, headers: h, body: payload });
     if (binary) {
+      if (res.status === 202) {
+        // Durable retrieval in progress (ARCHITECTURE §9.3): surface the JSON body as a
+        // typed rehydrating error so callers can wait or fail fast with --no-wait.
+        const text = await res.text();
+        let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+        const err = new Error(`${method} ${path} → 202 ${data.error || 'rehydrating'}`.trim());
+        err.status = 202; err.code = data.error || 'rehydrating'; err.data = data;
+        throw err;
+      }
       if (!res.ok) {
         const text = await res.text();
         let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
@@ -99,6 +108,11 @@ class Client {
     }
     const text = await res.text();
     let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    if (res.status === 202) {
+      const err = new Error(`${method} ${path} → 202 ${data.error || 'rehydrating'}`.trim());
+      err.status = 202; err.code = data.error || 'rehydrating'; err.data = data;
+      throw err;
+    }
     if (!res.ok) {
       const err = new Error(`${method} ${path} → ${res.status} ${data.error || ''}`.trim());
       err.status = res.status; err.code = data.error; err.data = data;
@@ -144,7 +158,7 @@ function printHelp() {
   console.log(`orbit ${VERSION}\n\n` +
     '  orbit login --url <base> --token <token>\n  orbit status | config show\n' +
     '  orbit resolve <id>   (any copied Orbit id → object, revision, Work context)\n' +
-    '  orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|rehydrate|resolve|zip' + String.fromCharCode(10) +
+    '  orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|rehydrate|resolve|zip|durable' + String.fromCharCode(10) +
     '  orbit object create|get|list|update|revisions|relations\n' +
     '  orbit artifact create|show|revisions|revise|feedback\n' +
     '  orbit dispatch publish <file>|list|show|revise|archive\n' +
@@ -417,7 +431,7 @@ function dispatchInput(flags, fileArg) {
 // Exit codes here are part of the agent contract: 0 ok, 1 error, 2 usage, 3 auth,
 // 4 conflict / precondition_required, 5 not_found.
 
-const FILES_USAGE = 'usage: orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|rehydrate|resolve|zip';
+const FILES_USAGE = 'usage: orbit files ls|get|pull|read|show|push|upload|push-dir|mkdir|mv|rm|download|revisions|rehydrate|resolve|zip|durable';
 const TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.json']);
 const MIME_BY_EXT = {
   '.md': 'text/markdown', '.markdown': 'text/markdown', '.txt': 'text/plain', '.csv': 'text/csv',
@@ -546,6 +560,219 @@ function filesError(e, flags) {
   fail(`${code} — ${e.message}`, 1);
 }
 
+// ------------------------------------------------------- durable files (C05) ---
+// The bridge owns the durable copy of attested file versions under
+// ~/.local/state/orbit-bridge/<environment>/durable-files (or
+// ORBIT_DURABLE_FILES_DIR). These commands inspect that store from the operator's
+// side; they never modify it. The bridge handles persist/rehydrate automatically, so
+// an agent never needs to call these.
+
+function durableRoots() {
+  const env = process.env;
+  const roots = [];
+  const add = (r) => { if (r && existsSync(r) && !roots.includes(r)) roots.push(r); };
+  if (env.ORBIT_DURABLE_FILES_DIR) { add(env.ORBIT_DURABLE_FILES_DIR); return roots; }
+  if (env.ORBIT_BRIDGE_STATE_DIR) add(join(env.ORBIT_BRIDGE_STATE_DIR, 'durable-files'));
+  const stateBase = env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+  const base = join(stateBase, 'orbit-bridge');
+  const envName = String(env.ORBIT_BRIDGE_ENVIRONMENT || '').trim().toLowerCase();
+  if (envName) add(join(base, envName.replace(/[^a-z0-9._-]/g, '-').slice(0, 64), 'durable-files'));
+  add(join(base, 'durable-files'));
+  try {
+    for (const d of readdirSync(base, { withFileTypes: true })) {
+      if (d.isDirectory() && !['tmp', 'quarantine'].includes(d.name)) add(join(base, d.name, 'durable-files'));
+    }
+  } catch { /* no state directory yet */ }
+  if (!roots.length) roots.push(env.ORBIT_DURABLE_FILES_DIR || join(base, 'durable-files'));
+  return roots;
+}
+
+function readDurableRecords(roots = durableRoots()) {
+  const records = [];
+  for (const root of roots) {
+    let workspaces = [];
+    try { workspaces = readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const ws of workspaces) {
+      if (!ws.isDirectory() || ['tmp', 'quarantine'].includes(ws.name)) continue;
+      const versionsDir = join(root, ws.name, 'versions');
+      let fileDirs = [];
+      try { fileDirs = readdirSync(versionsDir, { withFileTypes: true }); } catch { continue; }
+      for (const fd of fileDirs) {
+        if (!fd.isDirectory()) continue;
+        let names = [];
+        try { names = readdirSync(join(versionsDir, fd.name)); } catch { continue; }
+        for (const name of names) {
+          if (!name.endsWith('.json')) continue;
+          try {
+            const rec = JSON.parse(readFileSync(join(versionsDir, fd.name, name), 'utf8'));
+            if (!rec || !rec.file_id || !rec.version_id || !rec.sha256) continue;
+            const blobPath = join(root, ws.name, 'blobs', rec.sha256.slice(0, 2), rec.sha256);
+            records.push({ ...rec, __root: root, __blob_path: blobPath });
+          } catch { /* skip unreadable record */ }
+        }
+      }
+    }
+  }
+  return records.sort((a, b) => String(a.stored_at || '').localeCompare(String(b.stored_at || '')));
+}
+
+function readDurableReconcile(roots = durableRoots()) {
+  for (const root of roots) {
+    try { return { ...JSON.parse(readFileSync(join(root, 'reconcile-status.json'), 'utf8')), root }; }
+    catch { /* try next root */ }
+  }
+  return null;
+}
+
+function localCopyState(rec) {
+  if (!existsSync(rec.__blob_path)) return 'missing';
+  try {
+    const bytes = readFileSync(rec.__blob_path);
+    if (bytes.length !== Number(rec.bytes)) return 'corrupt';
+    return sha256Hex(bytes) === rec.sha256 ? 'present' : 'corrupt';
+  } catch { return 'missing'; }
+}
+
+async function waitForRetrieval(c, fileIds, flags) {
+  const deadline = Date.now() + 60000;
+  const pending = new Set(fileIds.filter(Boolean));
+  let announced = false;
+  let retryAfter = 1500;
+  while (pending.size) {
+    if (Date.now() > deadline) {
+      fail('still retrieving after 60s — your agent may be offline; try again shortly (or pass --no-wait)', 1);
+    }
+    if (!announced) {
+      process.stderr.write(`orbit: retrieving ${pending.size} file${pending.size === 1 ? '' : 's'} from your agent…\n`);
+      announced = true;
+    }
+    for (const id of [...pending]) {
+      const st = await c.send('GET', `/files/${encodeURIComponent(id)}/content-status`);
+      retryAfter = Math.min(Math.max(Number(st.retry_after_ms) || 1500, 200), 5000);
+      if (st.state === 'active') pending.delete(id);
+      else if (st.unavailable_reason) {
+        fail(`retrieval unavailable (${st.unavailable_reason}) — your agent could not restore ${id}`, 1);
+      } else if (st.state === 'expired' || st.state === 'deleted') {
+        fail(`file ${id} is ${st.state}; it cannot be restored automatically`, 1);
+      }
+    }
+    if (pending.size) await sleep(retryAfter);
+  }
+}
+
+// Fetch file content, waiting out a 202 rehydrating response (ARCHITECTURE §9.3).
+async function fetchFileContent(c, id, opts, flags) {
+  for (;;) {
+    try {
+      return await c.send('GET', `/files/${encodeURIComponent(id)}/content`, { ...opts, binary: true });
+    } catch (e) {
+      if (e.status !== 202 || e.code !== 'rehydrating') throw e;
+      if (flags['no-wait']) fail(`file ${id} is rehydrating — retry shortly (--no-wait given)`, 1);
+      await waitForRetrieval(c, [e.data?.file_id || id], flags);
+    }
+  }
+}
+
+async function filesDurable(c, rest, flags) {
+  const usage = 'usage: orbit files durable list|status <file-id|path>|verify [<file-id>] [--json]';
+  const sub = rest[0];
+  if (!sub) fail(usage, 2);
+  const roots = durableRoots();
+  const records = readDurableRecords(roots);
+  if (sub === 'list') {
+    const reconcile = readDurableReconcile(roots);
+    if (flags.json) {
+      console.log(JSON.stringify({ roots, records: records.map(({ __root, __blob_path, ...r }) => r), reconcile }, null, 2));
+      return 0;
+    }
+    if (!records.length) {
+      console.log(`(no durable copies in ${roots.join(', ')})`);
+      return 0;
+    }
+    for (const r of records) {
+      console.log([
+        r.file_id, r.version_id, r.sha256, r.bytes, r.stored_at, r.source || '-',
+        r.attested_at || '-', r.lost ? 'LOST' : (r.corrupt ? 'CORRUPT' : 'ok'),
+      ].join('\t'));
+    }
+    if (reconcile?.at) {
+      console.error(`orbit: last reconcile ${reconcile.at} — entries=${reconcile.entries} repaired=${reconcile.repaired} lost=${reconcile.lost}`);
+    }
+    return 0;
+  }
+  if (sub === 'status') {
+    if (!rest[1]) fail('usage: orbit files durable status <file-id|path> [--json]', 2);
+    const r = await resolveFilesRef(c, rest[1], 'file');
+    if (r.kind !== 'file') fail(`not a file: ${rest[1]}`, 2);
+    const mine = records.filter((x) => x.file_id === r.id);
+    const latest = mine[mine.length - 1] || null;
+    let server = null;
+    try { server = await c.send('GET', `/files/${encodeURIComponent(r.id)}`); } catch (e) { if (e.status !== 404) throw e; }
+    let status = null;
+    try { status = await c.send('GET', `/files/${encodeURIComponent(r.id)}/content-status`); } catch (e) { if (e.status !== 404) throw e; }
+    const localCopy = latest ? localCopyState(latest) : 'missing';
+    const out = {
+      file_id: r.id,
+      version_id: latest?.version_id || status?.version_id || null,
+      sha256: latest?.sha256 || status?.durable?.sha256 || null,
+      bytes: latest?.bytes ?? null,
+      local_copy: localCopy,
+      stored_at: latest?.stored_at || null,
+      attested_at: latest?.attested_at || status?.durable?.attested_at || null,
+      durable_root: latest?.__root || null,
+      state: status?.state || server?.file?.state || null,
+      expires_at: status?.expires_at ?? server?.file?.expires_at ?? null,
+      durable: status?.durable || null,
+      reconcile: readDurableReconcile(roots),
+    };
+    if (flags.json) { console.log(JSON.stringify(out, null, 2)); return 0; }
+    console.log(`file\t${out.file_id}`);
+    console.log(`version\t${out.version_id || '-'}`);
+    console.log(`sha256\t${out.sha256 || '-'}`);
+    console.log(`local_copy\t${out.local_copy}\t${out.durable_root || ''}`);
+    console.log(`attested\t${out.durable?.attested || out.attested_at ? 'yes' : 'no'}\t${out.attested_at || ''}`);
+    console.log(`state\t${out.state || '-'}`);
+    console.log(`expires\t${out.expires_at || 'never'}`);
+    return 0;
+  }
+  if (sub === 'verify') {
+    const scopeId = rest[1] ? (await resolveFilesRef(c, rest[1], 'file')).id : null;
+    const scoped = scopeId ? records.filter((x) => x.file_id === scopeId) : records;
+    const results = [];
+    let failed = 0;
+    for (const rec of scoped) {
+      const local = localCopyState(rec);
+      let remote = 'unknown';
+      try {
+        const got = await c.send('GET', `/files/${encodeURIComponent(rec.file_id)}`);
+        const f = got.file || {};
+        remote = (f.content_hash === rec.sha256 || (got.version && got.version.content_hash === rec.sha256)) ? 'ok' : 'mismatch';
+        if (remote !== 'ok') failed += 1;
+      } catch (e) {
+        if (e.status === 401) throw e;
+        remote = e.status === 404 ? 'file_missing' : 'unreachable';
+        if (remote === 'file_missing') failed += 1;
+      }
+      if (local !== 'present') failed += 1;
+      results.push({
+        file_id: rec.file_id, version_id: rec.version_id, sha256: rec.sha256,
+        bytes: rec.bytes, local_copy: local, remote,
+      });
+    }
+    if (flags.json) { console.log(JSON.stringify({ ok: failed === 0, checked: results.length, failures: failed, results }, null, 2)); }
+    else {
+      for (const v of results) {
+        console.log(`${v.local_copy === 'present' && v.remote === 'ok' ? 'ok' : 'MISMATCH'}\t${v.file_id}\t${v.version_id}\tlocal=${v.local_copy}\tremote=${v.remote}\t${v.sha256}`);
+      }
+      if (!results.length) console.log(`(no durable records to verify in ${roots.join(', ')})`);
+      console.log(`${results.length} checked, ${failed} failed`);
+    }
+    if (failed > 0) process.exitCode = 1;
+    return failed === 0 ? 0 : 1;
+  }
+  fail(`unknown durable command: ${sub}\n${usage}`, 2);
+}
+
 async function filesLs(c, rest, flags) {
   const usage = 'usage: orbit files ls [<folder-id|path>] [--limit N] [--offset N] [--sort name|updated|manual] [--json]';
   let folderId = 'root';
@@ -561,10 +788,16 @@ async function filesLs(c, rest, flags) {
   if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
   const rows = [
     ...(data.folders || []).map((f) => ({ name: `${f.name}/`, size: '-', updated: f.updated_at || '', id: f.id })),
-    ...(data.files || []).map((f) => ({ name: f.filename, size: f.size, updated: f.updated_at || '', id: f.id })),
+    ...(data.files || []).map((f) => ({
+      name: f.filename, size: f.size, updated: f.updated_at || '', id: f.id,
+      state: f.state || 'active', durable: f.durable ? 'durable' : '',
+    })),
   ];
   if (!rows.length) console.log('(empty)');
-  for (const row of rows) console.log(`${row.name}\t${row.size}\t${row.updated}\t${row.id}`);
+  for (const row of rows) {
+    const extra = row.name.endsWith('/') ? '' : `\t${row.state}${row.durable ? `\t${row.durable}` : ''}`;
+    console.log(`${row.name}\t${row.size}\t${row.updated}\t${row.id}${extra}`);
+  }
   if (data.next_offset) console.error(`orbit: ${data.total} entries; next page: --offset ${data.next_offset}`);
   return 0;
 }
@@ -621,9 +854,7 @@ async function filesPull(c, rest, flags) {
       manifestFiles.push({ path: rel, file_id: f.file_id, version_id: f.version_id, content_hash: f.content_hash, size: f.size });
       continue;
     }
-    const got = await c.send('GET', `/files/${encodeURIComponent(f.file_id)}/content`, {
-      query: { version: versionId }, binary: true,
-    });
+    const got = await fetchFileContent(c, f.file_id, { query: { version: versionId } }, flags);
     const gotHash = sha256Hex(got.bytes);
     if (local && gotHash === localHash && !flags.force) {
       skipped.push(rel);
@@ -686,7 +917,7 @@ async function filesRead(c, rest, flags) {
     console.log(JSON.stringify({ file, version: rev.version, content: rev.content }, null, 2));
     return 0;
   }
-  const got = await c.send('GET', `/files/${encodeURIComponent(r.id)}/content`, { query: { version: versionId }, binary: true });
+  const got = await fetchFileContent(c, r.id, { query: { version: versionId } }, flags);
   process.stdout.write(got.bytes);
   return 0;
 }
@@ -710,6 +941,8 @@ async function filesShow(c, rest, flags) {
     console.log(`retention\t${f.retention_class}\t${f.retention_state || 'active'}${f.expires_at ? `\t${f.expires_at}` : ''}\tavailable=${f.content_available !== false}`);
   }
   console.log(`updated\t${f.updated_at}`);
+  if (f.state !== undefined) console.log(`state\t${f.state}${f.durable ? '\tdurable' : ''}${f.durable_at ? `\tsince ${f.durable_at}` : ''}`);
+  if (f.retrieval) console.log(`retrieval\t${f.retrieval}`);
   return 0;
 }
 
@@ -967,9 +1200,7 @@ async function filesDownload(c, rest, flags) {
   if (existsSync(dest) && statSync(dest).isDirectory()) fail(`files download: ${dest} is a directory; pass a file path`, 2);
   const pinned = textFlag(flags, 'version', 'files download');
   const versionId = pinned || file.current_version_id;
-  const got = await c.send('GET', `/files/${encodeURIComponent(r.id)}/content`, {
-    query: { version: versionId, download: 1 }, binary: true,
-  });
+  const got = await fetchFileContent(c, r.id, { query: { version: versionId, download: 1 } }, flags);
   mkdirSync(dirname(dest), { recursive: true });
   writeFileSync(dest, got.bytes);
   const hash = sha256Hex(got.bytes);
@@ -1030,7 +1261,19 @@ async function filesZip(c, rest, flags) {
   const r = await resolveFilesRef(c, ref, 'folder');
   if (r.kind !== 'folder') fail(`not a folder: ${ref}`, 2);
   const dest = resolvePath(destArg);
-  const got = await c.send('GET', `/folders/${encodeURIComponent(r.id)}/zip`, { binary: true });
+  let got;
+  for (;;) {
+    try {
+      got = await c.send('GET', `/folders/${encodeURIComponent(r.id)}/zip`, { binary: true });
+      break;
+    } catch (e) {
+      if (e.status !== 202 || e.code !== 'rehydrating') throw e;
+      if (flags['no-wait']) fail(`folder ${r.id} has files rehydrating — retry shortly (--no-wait given)`, 1);
+      const ids = (e.data?.files || []).map((f) => f.file_id).filter(Boolean);
+      if (!ids.length) fail('folder is rehydrating but the server named no files to wait for', 1);
+      await waitForRetrieval(c, ids, flags);
+    }
+  }
   mkdirSync(dirname(dest), { recursive: true });
   writeFileSync(dest, got.bytes);
   const hash = sha256Hex(got.bytes);
@@ -1050,7 +1293,7 @@ async function runFiles(c, cmd, rest, flags) {
     push: filesPush, upload: filesPush, 'push-dir': filesPushDir,
     mkdir: filesMkdir, mv: filesMv, move: filesMv, rm: filesRm, delete: filesRm,
     download: filesDownload, revisions: filesRevisions, revs: filesRevisions,
-    resolve: filesResolve, zip: filesZip, rehydrate: filesRehydrate,
+    resolve: filesResolve, zip: filesZip, durable: filesDurable,
   };
   const handler = table[cmd];
   if (!handler) fail(`unknown files command: ${cmd}\n${FILES_USAGE}`, 2);
