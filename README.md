@@ -37,9 +37,9 @@ orbit files get <folder-id|path> [--depth N]
 orbit files pull <folder-id|path> [<dir>] [--force] [--version <fver-id>]
 orbit files read <file-id|path> [--version <fver-id>]
 orbit files show <file-id|path>
-orbit files push <local-path> <folder-id|path> [--name <filename>] [--replace <file-id>] [--base <fver-id>]
+orbit files push <local-path> <folder-id|path> [--name <filename>] [--replace <file-id>] [--base <fver-id>] [--work-session <work-id>]
 orbit files push <local-path> <folder> --update        # continue from .orbit/manifest.json
-orbit files push-dir <dir> <folder-id|path>
+orbit files push-dir <dir> <folder-id|path> [--work-session <work-id>]
 orbit files mkdir <name> [--parent <folder-id|path>]
 orbit files mv <folder-or-file-id> [--to <folder-id|path>] [--name <new-name>]
 orbit files rm <folder-or-file-id> [--folder] [--recursive] [--yes]
@@ -140,6 +140,13 @@ orbit files push ./brief/notes.md fld_0123456789abcdef --update --json  # prints
   `PUT /files/:id/markdown`; other kinds go to `PUT /files/:id/content` with `?base_version_id=`.
   Passing `--base <fver_…>` pins the version explicitly. A stale or missing precondition exits **4** with
   the current version id and hash (and the JSON error body with `--json`); the local file is left alone.
+- **`--work-session <work-id>`** links the pushed file to a Work session: the server records it as one of
+  that session's outputs (`data.outputs`, a `produced` relationship, `produced_by_work` on the file) and
+  echoes `work_session_id` in the response. It is the file analogue of `--work-session` on
+  `orbit artifact create|revise`. When the bridge runs a Work turn it exports `ORBIT_WORK_SESSION`, and a
+  push in that turn links to it without the flag (`--work-session ''` opts out). Every write path carries
+  it: the JSON body, the multipart form, `PUT /files/:id/markdown` and `PUT /files/:id/content`. An
+  unknown id exits **5** with `work_not_found` and writes nothing.
 - **Exit codes for scripts**: `0` ok · `1` error · `2` usage · `3` config/auth · `4` `conflict` /
   `precondition_required` (re-read and retry) · `5` `not_found` (bad id, foreign workspace, trashed).
 - **Fail closed**: an unknown id is `orbit: not_found — …` and exit 5. Never guess a similar name;

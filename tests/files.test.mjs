@@ -72,8 +72,8 @@ function startStack(seed = SEED) {
   };
 }
 
-function run(cfg, args, cwd) {
-  const base = { ...process.env, ORBIT_CONFIG: cfg };
+function run(cfg, args, cwd, extraEnv = {}) {
+  const base = { ...process.env, ORBIT_CONFIG: cfg, ...extraEnv };
   delete base.ORBIT_TOKEN;
   delete base.ORBIT_URL;
   const r = spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', timeout: 20000, env: base, cwd });
@@ -244,6 +244,56 @@ test('files push creates a text file through the JSON endpoint and a binary file
   const badFolder = run(s.cfg, ['files', 'push', md, 'fld_ffffffffffffffff']);
   assert.equal(badFolder.code, 5, badFolder.err);
   assert.match(badFolder.err, /not_found/);
+}));
+
+test('files push --work-session links the upload to the Work session (flag, env default, replace)', () => withStack(async (s) => {
+  const work = dir('worksession');
+  const md = join(work, 'result.md');
+  writeFileSync(md, '# Result\nLinked to the session.\n');
+  const WORK = 'work_1234567890ab';
+
+  // text upload → JSON body carries work_session_id
+  const r = run(s.cfg, ['files', 'push', md, FOLDER, '--work-session', WORK, '--json']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).work_session_id, WORK, 'the server-authorized link is echoed');
+  const created = s.requests().filter((q) => q.method === 'POST' && q.url === '/api/v1/files').pop();
+  assert.equal(created.body.work_session_id, WORK);
+
+  // binary upload → multipart field, not a JSON body
+  const png = join(work, 'shot.png');
+  writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]));
+  const up = run(s.cfg, ['files', 'push', png, FOLDER, '--name', 'shot.png', '--work-session', WORK]);
+  assert.equal(up.code, 0, up.err);
+  const mp = s.requests().filter((q) => q.method === 'POST' && q.url === '/api/v1/files').pop();
+  assert.match(mp.contentType, /multipart\/form-data/);
+  assert.equal(mp.body.work_session_id, WORK);
+
+  // no flag and no env → no field at all (an ordinary upload)
+  const plain = join(work, 'plain.md');
+  writeFileSync(plain, '# Plain\n');
+  const p = run(s.cfg, ['files', 'push', plain, FOLDER]);
+  assert.equal(p.code, 0, p.err);
+  const plainReq = s.requests().filter((q) => q.method === 'POST' && q.url === '/api/v1/files').pop();
+  assert.equal(plainReq.body.work_session_id, undefined);
+
+  // the bridge exports ORBIT_WORK_SESSION for a Work turn: push forwards it without the flag
+  const envFile = join(work, 'env2.md');
+  writeFileSync(envFile, '# Env2\n');
+  const e2 = run(s.cfg, ['files', 'push', envFile, FOLDER], undefined, { ORBIT_WORK_SESSION: WORK });
+  assert.equal(e2.code, 0, e2.err);
+  const envReq = s.requests().filter((q) => q.method === 'POST' && q.url === '/api/v1/files').pop();
+  assert.equal(envReq.body.work_session_id, WORK);
+
+  // replacing a file (--replace) forwards the session on the replace endpoint too
+  const rep = run(s.cfg, ['files', 'push', md, FOLDER, '--replace', INSTRUCTIONS, '--base', 'fver_0000000000000001', '--work-session', WORK, '--json']);
+  assert.equal(rep.code, 0, rep.err);
+  const repReq = s.requests().filter((q) => q.method === 'PUT').pop();
+  assert.equal(repReq.body.work_session_id, WORK);
+
+  // an unknown session is not_found (exit 5), not a silent unlinked upload
+  const bad = run(s.cfg, ['files', 'push', md, FOLDER, '--name', 'bad.md', '--work-session', 'work_0000000000000000']);
+  assert.equal(bad.code, 5, bad.err);
+  assert.match(bad.err, /not_found/);
 }));
 
 test('files push --update continues from the pulled manifest; a stale base exits 4 and leaves the local file untouched', () => withStack(async (s) => {

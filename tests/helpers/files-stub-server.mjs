@@ -177,7 +177,7 @@ const server = createServer(async (req, res) => {
     else if (contentType.includes('multipart/form-data')) {
       try {
         const form = await new Response(raw, { headers: { 'content-type': contentType } }).formData();
-        logged.body = { folder_id: form.get('folder_id'), filename: form.get('filename'), file: { name: form.get('file')?.name, size: form.get('file')?.size, type: form.get('file')?.type } };
+        logged.body = { folder_id: form.get('folder_id'), filename: form.get('filename'), work_session_id: form.get('work_session_id'), file: { name: form.get('file')?.name, size: form.get('file')?.size, type: form.get('file')?.type } };
       } catch (e) { logged.body = { parse_error: String(e) }; }
     }
     appendFileSync(logFile, JSON.stringify(logged) + '\n');
@@ -318,7 +318,7 @@ const server = createServer(async (req, res) => {
     });
   }
   if (route === '/files' && method === 'POST') {
-    let folderId; let filename; let content; let mime; let text; let bytes;
+    let folderId; let filename; let content; let mime; let text; let bytes; let workSession = null;
     if (contentType.includes('multipart/form-data')) {
       let form;
       try { form = await new Response(raw, { headers: { 'content-type': contentType } }).formData(); }
@@ -331,6 +331,7 @@ const server = createServer(async (req, res) => {
       bytes = Buffer.from(await part.arrayBuffer());
       mime = part.type || 'application/octet-stream';
       text = false;
+      workSession = form.get('work_session_id') ? String(form.get('work_session_id')) : null;
     } else {
       let body;
       try { body = JSON.parse(raw.toString('utf8')); } catch { return err(res, 400, 'bad_json'); }
@@ -340,8 +341,12 @@ const server = createServer(async (req, res) => {
       mime = body.mime || 'text/plain';
       content = body.content;
       text = true;
+      workSession = body.work_session_id ? String(body.work_session_id) : null;
     }
     if (folderId && !folders.has(folderId)) return err(res, 404, 'folder_not_found');
+    if (workSession && workSession === 'work_0000000000000000') {
+      return err(res, 404, 'work_not_found', { work_session_id: workSession });
+    }
     if (!filename) return err(res, 400, 'invalid_name');
     if (isTaken(folderId, filename)) return err(res, 409, 'name_taken');
     const f = {
@@ -352,7 +357,7 @@ const server = createServer(async (req, res) => {
     };
     const { version, file: after } = addVersion(f, bytes, { mime, source: 'upload', text });
     files.set(f.id, after);
-    return json(res, 201, { file: fileView(after), version: versionView(version) });
+    return json(res, 201, { file: fileView(after), version: versionView(version), ...(workSession ? { work_session_id: workSession } : {}) });
   }
 
   const fileOne = route.match(/^\/files\/([^/]+)$/);

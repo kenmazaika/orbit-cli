@@ -673,17 +673,20 @@ async function filesShow(c, rest, flags) {
   return 0;
 }
 
-async function pushFile(c, { localPath, bytes, name, folderRef, folderId, replaceId, baseVersion }) {
+async function pushFile(c, { localPath, bytes, name, folderRef, folderId, replaceId, baseVersion, workSession }) {
   const text = isTextSource(name, bytes);
   const mime = mimeFor(name);
+  // A Work session is named so the upload is recorded as one of the session's
+  // outputs (D4). Absent a value nothing changes: the file is a plain upload.
+  const link = workSession ? { work_session_id: workSession } : {};
   if (replaceId) {
     if (text) {
-      const body = { content: bytes.toString('utf8'), source: 'agent' };
+      const body = { content: bytes.toString('utf8'), source: 'agent', ...link };
       if (baseVersion) body.base_version_id = baseVersion;
       return { action: 'updated', result: await c.send('PUT', `/files/${encodeURIComponent(replaceId)}/markdown`, { body }) };
     }
     return { action: 'updated', result: await c.send('PUT', `/files/${encodeURIComponent(replaceId)}/content`, {
-      bytes, query: { base_version_id: baseVersion, source: 'agent' },
+      bytes, query: { base_version_id: baseVersion, source: 'agent', ...link },
       headers: { 'content-type': mime },
     }) };
   }
@@ -695,18 +698,19 @@ async function pushFile(c, { localPath, bytes, name, folderRef, folderId, replac
   }
   if (text) {
     return { action: 'created', result: await c.send('POST', '/files', {
-      body: { folder_id: targetFolderId, filename: name, content: bytes.toString('utf8'), mime },
+      body: { folder_id: targetFolderId, filename: name, content: bytes.toString('utf8'), mime, ...link },
     }) };
   }
   const form = new FormData();
   form.set('folder_id', targetFolderId || '');
   form.set('filename', name);
+  if (workSession) form.set('work_session_id', workSession);
   form.set('file', new Blob([bytes], { type: mime }), name);
   return { action: 'created', result: await c.send('POST', '/files', { form }) };
 }
 
 async function filesPush(c, rest, flags) {
-  const usage = 'usage: orbit files push <local-path> <folder-id|path> [--name <filename>] [--replace <file-id>] [--base <version-id>] [--update] [--json]';
+  const usage = 'usage: orbit files push <local-path> <folder-id|path> [--name <filename>] [--replace <file-id>] [--base <version-id>] [--update] [--work-session <work-id>] [--json]';
   const localPath = rest[0];
   const folderRef = rest[1];
   if (!localPath) fail(usage, 2);
@@ -717,6 +721,7 @@ async function filesPush(c, rest, flags) {
   const name = textFlag(flags, 'name', 'files push') || basename(localPath);
   let replaceId = textFlag(flags, 'replace', 'files push');
   let baseVersion = textFlag(flags, 'base', 'files push');
+  const workSession = workSessionId(flags);
 
   if (!replaceId && flags.update) {
     // `--update` continues from the manifest a `pull` wrote next to the file.
@@ -733,7 +738,7 @@ async function filesPush(c, rest, flags) {
   }
   if (!replaceId && !folderRef) fail(usage, 2);
 
-  const { action, result } = await pushFile(c, { localPath, bytes, name, folderRef, replaceId, baseVersion });
+  const { action, result } = await pushFile(c, { localPath, bytes, name, folderRef, replaceId, baseVersion, workSession });
   if (flags.json) { console.log(JSON.stringify(result, null, 2)); return 0; }
   const file = result.file || {};
   const version = result.version || {};
@@ -742,10 +747,11 @@ async function filesPush(c, rest, flags) {
 }
 
 async function filesPushDir(c, rest, flags) {
-  const usage = 'usage: orbit files push-dir <dir> <folder-id|path> [--json]';
+  const usage = 'usage: orbit files push-dir <dir> <folder-id|path> [--work-session <work-id>] [--json]';
   const dirArg = rest[0];
   const folderRef = rest[1];
   if (!dirArg || !folderRef) fail(usage, 2);
+  const workSession = workSessionId(flags);
   const root = resolvePath(dirArg);
   if (!existsSync(root) || !statSync(root).isDirectory()) fail(`files push-dir: ${dirArg} is not a directory`, 2);
   const target = await resolveFilesRef(c, folderRef, 'folder');
@@ -784,7 +790,7 @@ async function filesPushDir(c, rest, flags) {
     const folderId = folderIds.get(parentRel) ?? target.id;
     try {
       const bytes = readFileSync(e.abs);
-      const { result } = await pushFile(c, { localPath: e.abs, bytes, name: e.rel.split('/').pop(), folderId });
+      const { result } = await pushFile(c, { localPath: e.abs, bytes, name: e.rel.split('/').pop(), folderId, workSession });
       uploaded.push({ path: e.rel, file_id: result.file?.id, version_id: result.version?.id, version: result.version?.version });
     } catch (err) {
       failed.push({ path: e.rel, error: err.code || err.message });
@@ -1544,6 +1550,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     if (e.code === 'artifact_identity_conflict') {
       fail('this Work session already owns a different artifact; use --intent separate to create a new deliverable', 1);
+    }
+    if (e.code === 'work_not_found') {
+      fail(`not_found — no Work session "${e.data?.work_session_id || ''}" in this workspace; the upload was not written`, 5);
     }
     fail(e.message || String(e), 1);
   });
