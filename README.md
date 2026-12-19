@@ -129,8 +129,6 @@ habits are preferences, not policy.
   or artifact instead of duplicating a long report inside it.
 - Use Files for the supporting material, not a new artifact or dispatch per attachment.
 
-`orbit --help` prints a short version of these rules.
-
 ## Folders and files
 
 A folder is how the person hands an agent a bundle of material: instructions, references, images.
