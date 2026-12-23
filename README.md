@@ -134,6 +134,11 @@ orbit bridge run --script ./my-adapter.mjs
 Global flags: `--json`, `--file`, `--stdin`, `--text`. Exit codes: `0` ok, `1` error, `2` usage, `3` auth.
 `orbit files` adds `4` (`conflict` / `precondition_required`) and `5` (`not_found`) — see [Folders and files](#folders-and-files).
 
+The canonical version of this guide is the `orbit` skill that Orbit's onboarding installs
+(`orbit-bridge/skills/orbit/SKILL.md`, version 2.0.0); this section mirrors its routing block
+verbatim, and worked delivery examples live in `skills/orbit/references/scenarios.md`.
+
+<!-- orbit-routing:start -->
 ## Where output goes
 
 Use the lightest-weight Orbit surface that fits the task. Ordinary requests are answered
@@ -142,13 +147,14 @@ Orbit object — never the same result in two places, and never a long report pa
 short notification. These rules describe Orbit in general; a person's personal delivery
 habits are preferences, not policy.
 
-| Surface | Use it for | Examples |
+| Surface | Use it for | Do not use it for |
 | --- | --- | --- |
-| **Dispatches** | Substantial asynchronous material meant mainly to be read | scheduled daily report, weekly strategic review, recurring research briefing, periodic operational summary — what a scheduled email would have carried |
-| **Inbox** | Something that needs the person's attention; concise, linking to the material | actionable recommendation, approval request, decision, important notification, completed work to review, notification that a file is ready |
-| **Artifacts** | Collaborative, evolving written deliverables | blog post, newsletter, long-form document, proposal — anything revised over time; supporting research, images and PDFs live in Files |
-| **Work** | Interactive exploration, planning and execution | exploring an idea, refining a rough dictation, developing an editorial approach, planning an engineering project, executing a defined task |
-| **Files** | Transfer, staging, organization and reuse of supporting material; a bridge between Orbit and the agent's local environment | preparing sprint instructions, queuing files for an agent, moving a document between phone and server, receiving an agent-generated PDF, organizing screenshots and research, reusable attachments for an artifact |
+| **Files** | Sprint and research packages, completion reports, evidence, datasets, technical docs, PDFs, visuals: one folder home per piece of work, with a `00-START-HERE.md` when it is substantial | A separate folder or file per document; an undifferentiated dump; a second home for the same report |
+| **Inbox** | Something that needs the person's attention: a real decision (one atomic item or one meaningful grouping), or the single completion notice for a finished piece of work that links the index | One notification per file; the whole report pasted into the body; an FYI with nothing to decide; narrating internal activity |
+| **Work** | Interactive exploration, planning, refinement, approval and execution; a session keeps links to the sprint, decision, evidence or artifact it came from | Blanket approval of unrelated changes; a session invented only to fill the board |
+| **Artifacts** | Living deliverables the person and agent revise together: blog drafts, editorial work, documents with a real revision history | A completion report; a copy of a Files report; a container auto-created for an ordinary result |
+| **Feed** | Informational updates and noteworthy findings that do not need immediate action — dispatches, digests, observations | Decisions (Inbox); task requests (Work); sprint completion notices (Inbox) |
+| **Agent storage** | The canonical copies of working material, reports, research, code and knowledge, in the agent's own repository, vault or workspace | Treating Orbit as the only backup of important work |
 
 - Do not create a dispatch for every answer: most ad hoc questions and research requests get
   their answer directly in the conversation.
@@ -159,6 +165,9 @@ habits are preferences, not policy.
   `--ref <kind>:<id>[=<label>]` is repeatable (max 10; kind `file`, `folder`, `artifact`, `work`);
   the person opens it read-only in Orbit and can download it — never paste a raw frontend URL.
 - Use Files for the supporting material, not a new artifact or dispatch per attachment.
+- One result, one home: if the report lives in Files, the Inbox item links it and it is not
+  also an Artifact.
+<!-- orbit-routing:end -->
 
 ## Folders and files
 

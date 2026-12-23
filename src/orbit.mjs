@@ -169,10 +169,14 @@ function printHelp() {
     '  orbit eval status|batch|item|pair|resume|splits|pending|completed|label|export\n' +
     '  orbit watch [--object <id>] [--interval 2]\n' +
     '  orbit bridge run|status\n\n' +
-    'Where it goes: answer in chat unless the person asks for another surface. Dispatch = substantial\n' +
-    '  async reading; Inbox = needs attention (short, link to the material); Artifact = evolving\n' +
-    '  document; Work = exploration, planning, execution; Files = transfer, staging, reuse.\n' +
-    '  Lightest mechanism wins; one result, one object; personal delivery habits are not policy.\n\n' +
+    'Where it goes: use the lightest-weight Orbit surface that fits the task; ordinary requests\n' +
+    '  stay in chat. Files = one folder home per piece of work, with 00-START-HERE.md; Inbox = a\n' +
+    '  real decision (one atomic item or one meaningful grouping) or the single completion notice,\n' +
+    '  short and linked; Work = exploration, planning, approval, execution; Artifacts = living\n' +
+    '  documents revised together; Feed = informational dispatches; Agent storage = the durable\n' +
+    '  copies. One result becomes one Orbit object - never the same result in two places.\n' +
+    '  Personal delivery habits are preferences, not policy.\n' +
+    '  Full guide: the `orbit` skill (orbit-bridge skills/orbit/SKILL.md, versioned).\n\n' +
     'Flags: --json  --file  --stdin  --text');
 }
 
