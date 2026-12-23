@@ -163,7 +163,7 @@ function printHelp() {
     '  orbit artifact create|show|revisions|revise|feedback\n' +
     '  orbit dispatch publish <file>|list|show|revise|archive\n' +
     '  orbit article ...  (compatibility alias for dispatch)\n' +
-    '  orbit inbox send|list|show|respond|close|submit   (--ref kind:id[=label] on send/update)\n' +
+    '  orbit inbox send|list|show|respond|close|submit   (send: --ref kind:id[=label], --primary-ref, --kind, --items[-file], --outcome, --execution[-file])\n' +
     '  orbit work list|show <id>\n' +
     '  orbit actions pending|claim|progress|complete|fail\n' +
     '  orbit eval status|batch|item|pair|resume|splits|pending|completed|label|export\n' +
@@ -205,28 +205,169 @@ function requiredFlag(flags, key, what) {
   return value;
 }
 
+const REF_KINDS = ['file', 'folder', 'artifact', 'work'];
+
+function parseOneRef(entry, what, flag = '--ref') {
+  if (typeof entry !== 'string' || !entry.trim()) fail(`${what}: ${flag} must be <kind>:<id>[=<label>]`, 2);
+  const eq = entry.indexOf('=');
+  const spec = eq === -1 ? entry : entry.slice(0, eq);
+  const label = eq === -1 ? '' : entry.slice(eq + 1).trim();
+  const colon = spec.indexOf(':');
+  if (colon === -1) fail(`${what}: ${flag} must be <kind>:<id>[=<label>]`, 2);
+  const kind = spec.slice(0, colon).trim().toLowerCase();
+  const id = spec.slice(colon + 1).trim();
+  if (!REF_KINDS.includes(kind)) fail(`${what}: ${flag} kind must be file, folder, artifact or work`, 2);
+  if (!id || id.length > 64 || !/^[A-Za-z0-9_:-]+$/.test(id)) fail(`${what}: ${flag} id is invalid`, 2);
+  if (kind === 'file' && !id.startsWith('file_')) fail(`${what}: ${flag} file needs a file_… id`, 2);
+  if (kind === 'folder' && !id.startsWith('fld_')) fail(`${what}: ${flag} folder needs a fld_… id`, 2);
+  return { kind, id, ...(label ? { label } : {}) };
+}
+
 function parseRefFlags(flags, what = 'inbox send') {
   const raw = repeatedFlag(flags, 'ref', what);
-  if (!raw.length) return undefined;
-  if (raw.length > 10) fail(`${what}: --ref accepts at most 10 references`, 2);
-  const kinds = ['file', 'folder', 'artifact', 'work'];
-  const out = [];
-  for (const entry of raw) {
-    if (typeof entry !== 'string' || !entry.trim()) fail(`${what}: --ref must be <kind>:<id>[=<label>]`, 2);
-    const eq = entry.indexOf('=');
-    const spec = eq === -1 ? entry : entry.slice(0, eq);
-    const label = eq === -1 ? '' : entry.slice(eq + 1).trim();
-    const colon = spec.indexOf(':');
-    if (colon === -1) fail(`${what}: --ref must be <kind>:<id>[=<label>]`, 2);
-    const kind = spec.slice(0, colon).trim().toLowerCase();
-    const id = spec.slice(colon + 1).trim();
-    if (!kinds.includes(kind)) fail(`${what}: --ref kind must be file, folder, artifact or work`, 2);
-    if (!id || id.length > 64 || !/^[A-Za-z0-9_:-]+$/.test(id)) fail(`${what}: --ref id is invalid`, 2);
-    if (kind === 'file' && !id.startsWith('file_')) fail(`${what}: --ref file needs a file_… id`, 2);
-    if (kind === 'folder' && !id.startsWith('fld_')) fail(`${what}: --ref folder needs a fld_… id`, 2);
-    out.push({ kind, id, ...(label ? { label } : {}) });
+  // --primary-ref is a single ref that carries `primary: true`. It is never
+  // comma-split (a label may contain commas) and cannot be repeated: a second
+  // primary is ambiguous, so it fails client-side instead of picking one.
+  const primaryValue = flags['primary-ref'];
+  let primary;
+  if (primaryValue !== undefined) {
+    if (Array.isArray(primaryValue)) fail(`${what}: one --primary-ref only`, 2);
+    if (typeof primaryValue !== 'string' || !primaryValue.trim()) fail(`${what}: --primary-ref must be <kind>:<id>[=<label>]`, 2);
+    primary = parseOneRef(primaryValue, what, '--primary-ref');
   }
+  if (!raw.length && !primary) return undefined;
+  if (raw.length + (primary ? 1 : 0) > 10) fail(`${what}: --ref accepts at most 10 references`, 2);
+  const out = [];
+  // The primary ref comes first so a reader of refs[0] sees it without scanning.
+  if (primary) out.push({ ...primary, primary: true });
+  for (const entry of raw) out.push(parseOneRef(entry, what, '--ref'));
   return out;
+}
+
+const CLI_ACTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,31}$/;
+const CLI_MAX_ACTION_ITEMS = 50;
+
+function cleanActionText(value, max) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function firstActionText(entry, keys, max) {
+  for (const key of keys) {
+    const text = cleanActionText(entry[key], max);
+    if (text) return text;
+  }
+  return '';
+}
+
+/**
+ * Pure boundary transform for `orbit inbox send --items/--items-file`.
+ *
+ * Accepts an `ActionItem[]` or the batch-file shape `{items:[…], groups:[…]}`:
+ * `title` becomes `label`, `summary`/`why` become `detail` (clamped to 240),
+ * a group membership fills `group`, and `requires`/`depends_on` become
+ * `requires` (kept only when they name another kept item). Every other key is
+ * dropped — the linked file still carries the full story. Invalid rows are
+ * dropped with a warning rather than failing the whole item.
+ */
+export function normalizeCliActionItems(raw) {
+  const warnings = [];
+  let list;
+  let groups = [];
+  if (Array.isArray(raw)) list = raw;
+  else if (raw && typeof raw === 'object' && Array.isArray(raw.items)) {
+    list = raw.items;
+    if (Array.isArray(raw.groups)) groups = raw.groups;
+  } else {
+    return { ok: false, reason: 'items JSON must be an ActionItem[] or an object with an items array', items: [], warnings };
+  }
+  if (list.length > CLI_MAX_ACTION_ITEMS) {
+    return { ok: false, reason: `at most ${CLI_MAX_ACTION_ITEMS} action items (got ${list.length})`, items: [], warnings };
+  }
+
+  const groupOf = new Map();
+  for (const g of groups) {
+    if (!g || typeof g !== 'object') continue;
+    const key = cleanActionText(g.id ?? g.name, 24) || cleanActionText(g.name, 24);
+    if (!key || !Array.isArray(g.items)) continue;
+    for (const value of g.items) {
+      const id = typeof value === 'string' ? value.trim() : '';
+      if (id && !groupOf.has(id)) groupOf.set(id, key);
+    }
+  }
+
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      warnings.push(`item ${i + 1} is not an object — dropped`);
+      continue;
+    }
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!CLI_ACTION_ID_RE.test(id)) {
+      warnings.push(`item ${i + 1} has an invalid id (${JSON.stringify(entry.id ?? null)}) — dropped`);
+      continue;
+    }
+    if (seen.has(id)) {
+      warnings.push(`item ${id} repeats an id — later duplicate dropped`);
+      continue;
+    }
+    const label = firstActionText(entry, ['label', 'title'], 120);
+    if (!label) {
+      warnings.push(`item ${id} has no label/title — dropped`);
+      continue;
+    }
+    seen.add(id);
+    const item = { id, label };
+    const detail = firstActionText(entry, ['detail', 'summary', 'why'], 240);
+    if (detail) item.detail = detail;
+    const group = cleanActionText(entry.group, 24) || groupOf.get(id);
+    if (group) item.group = group;
+    const rawRequires = entry.requires !== undefined ? entry.requires : entry.depends_on;
+    if (Array.isArray(rawRequires)) {
+      const requires = [];
+      for (const value of rawRequires) {
+        const ref = typeof value === 'string' ? value.trim() : '';
+        if (!CLI_ACTION_ID_RE.test(ref) || requires.includes(ref)) continue;
+        requires.push(ref);
+        if (requires.length >= 8) break;
+      }
+      if (requires.length) item.requires = requires;
+    }
+    out.push(item);
+  }
+
+  const ids = new Set(out.map((item) => item.id));
+  for (const item of out) {
+    if (!item.requires) continue;
+    const kept = item.requires.filter((id) => ids.has(id));
+    if (kept.length) item.requires = kept;
+    else delete item.requires;
+  }
+  return { ok: true, items: out, warnings };
+}
+
+/** Read one JSON value from an inline flag or its `-file` twin. */
+function jsonFlagSource(flags, inlineKey, fileKey, what) {
+  const inline = flags[inlineKey];
+  const file = flags[fileKey];
+  const hasInline = inline !== undefined;
+  const hasFile = file !== undefined;
+  if (!hasInline && !hasFile) return undefined;
+  if (hasInline && hasFile) fail(`${what}: use only one of --${inlineKey} or --${fileKey}`, 2);
+  let raw;
+  if (hasFile) {
+    if (typeof file !== 'string' || !file.trim()) fail(`${what}: --${fileKey} needs a path`, 2);
+    const path = file.trim();
+    try { raw = path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8'); }
+    catch (e) { fail(`${what}: --${fileKey}: cannot read ${path} (${e.code || e.message})`, 2); }
+  } else {
+    if (typeof inline !== 'string' || !inline.trim()) fail(`${what}: --${inlineKey} needs JSON`, 2);
+    raw = inline;
+  }
+  try { return JSON.parse(raw); }
+  catch { fail(`${what}: --${hasFile ? fileKey : inlineKey} must be valid JSON`, 2); }
 }
 
 function repeatedFlag(flags, key, what) {
@@ -1591,7 +1732,7 @@ async function main() {
 
   if (group === 'inbox') {
     if (cmd === 'send') {
-      const usage = 'usage: orbit inbox send --title <title> [--text <body>|--file <path>|--stdin] [--type message|decision] [--actions a,b] [--instruction <text>] [--details json] [--ref kind:id[=label] ...]';
+      const usage = 'usage: orbit inbox send --title <title> [--text <body>|--file <path>|--stdin] [--type message|decision] [--actions a,b] [--instruction <text>] [--details json] [--kind <kind>] [--items json|--items-file <path>] [--outcome read|work|execute] [--execution json|--execution-file <path>] [--ref kind:id[=label] ...] [--primary-ref kind:id[=label]]';
       const title = textFlag(flags, 'title', 'inbox send');
       if (flags.type !== undefined && (typeof flags.type !== 'string' || !flags.type.trim())) fail('inbox send --type must be message or decision', 2);
       const actions = [...repeatedFlag(flags, 'actions', 'inbox send'), ...repeatedFlag(flags, 'options', 'inbox send')];
@@ -1603,6 +1744,47 @@ async function main() {
         if (typeof flags.details !== 'string') fail('inbox send --details must be JSON', 2);
         try { details = JSON.parse(flags.details); } catch { fail('inbox send --details must be JSON', 2); }
       }
+      const requireDetailsObject = (flag) => {
+        if (details !== undefined && (!details || typeof details !== 'object' || Array.isArray(details))) {
+          fail(`inbox send: --details must be a JSON object when used with ${flag}`, 2);
+        }
+      };
+      if (flags.kind !== undefined) {
+        const kind = textFlag(flags, 'kind', 'inbox send');
+        requireDetailsObject('--kind');
+        if (details && Object.prototype.hasOwnProperty.call(details, 'kind')) {
+          fail('inbox send: --kind conflicts with details.kind in --details', 2);
+        }
+        details = { ...(details || {}), kind };
+      }
+      const rawItems = jsonFlagSource(flags, 'items', 'items-file', 'inbox send');
+      if (rawItems !== undefined) {
+        const normalized = normalizeCliActionItems(rawItems);
+        if (!normalized.ok) fail(`inbox send: --items: ${normalized.reason}`, 2);
+        for (const warning of normalized.warnings) console.error(`orbit: inbox send: --items: ${warning}`);
+        requireDetailsObject('--items');
+        if (details && Object.prototype.hasOwnProperty.call(details, 'items')) {
+          fail('inbox send: --items conflicts with details.items in --details', 2);
+        }
+        details = { ...(details || {}), items: normalized.items };
+      }
+      let outcome;
+      if (flags.outcome !== undefined) {
+        if (typeof flags.outcome !== 'string' || !flags.outcome.trim()) fail('usage: orbit inbox send --outcome read|work|execute', 2);
+        outcome = flags.outcome.trim().toLowerCase();
+        if (!['read', 'work', 'execute'].includes(outcome)) fail('inbox send --outcome must be read, work or execute', 2);
+      }
+      let execution;
+      const rawExecution = jsonFlagSource(flags, 'execution', 'execution-file', 'inbox send');
+      if (rawExecution !== undefined) {
+        if (!rawExecution || typeof rawExecution !== 'object' || Array.isArray(rawExecution)) {
+          fail('inbox send: --execution must be a JSON object with a description or kind', 2);
+        }
+        const description = typeof rawExecution.description === 'string' ? rawExecution.description.trim() : '';
+        const kind = typeof rawExecution.kind === 'string' ? rawExecution.kind.trim() : '';
+        if (!description && !kind) fail('inbox send: --execution must declare a description or kind', 2);
+        execution = rawExecution;
+      }
       const body = readContent(flags, { what: 'inbox message', required: false });
       // A ref-only item is a real notification (e.g. "here is the report"), so it
       // passes the empty guard. `[]` is never sent when no --ref was given.
@@ -1613,10 +1795,12 @@ async function main() {
         choices: actions, instruction: flags.instruction === true ? '' : flags.instruction,
         externalId: textFlag(flags, 'id', 'inbox send'), source: textFlag(flags, 'source', 'inbox send') || 'cli',
         ...(refs ? { refs } : {}),
+        ...(outcome ? { outcome } : {}),
+        ...(execution !== undefined ? { execution } : {}),
       }), flags); return 0;
     }
     if (cmd === 'update') {
-      const usage = 'usage: orbit inbox update <id> [--title t] [--text body] [--summary s] [--ref kind:id[=label] ...] [--clear-refs]';
+      const usage = 'usage: orbit inbox update <id> [--title t] [--text body] [--summary s] [--ref kind:id[=label] ...] [--primary-ref kind:id[=label]] [--clear-refs]';
       const id = requiredId(rest[0], usage);
       const refs = parseRefFlags(flags, 'inbox update');
       const body = {};

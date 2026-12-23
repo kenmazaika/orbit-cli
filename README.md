@@ -83,6 +83,21 @@ orbit inbox send --title "Sprint complete" --text "The report is ready." \
 # The person taps the link -> read-only viewer + Download; gone/expired targets show a clear state.
 # --ref <kind>:<id>[=<label>] is repeatable (max 10). kind = file | folder | artifact | work;
 # the server validates the id belongs to this workspace (unknown/foreign -> invalid_ref, exit 1).
+#
+# Delivery contract fields on inbox send (all optional; older servers ignore them):
+orbit inbox send --title "Sprint complete" --text "Read 00-START-HERE." --kind sprint-completion \
+  --primary-ref file:file_0123456789abcdef="00-START-HERE.md" --ref folder:fld_0123456789abcdef
+orbit inbox send --title "Approve batch 1" --kind approval-batch --items-file batch1-items.json \
+  --outcome execute --execution '{"kind":"archive_items","description":"Archive the checked items"}'
+# --kind sets details.kind (conflicts with a kind already inside --details).
+# --items JSON | --items-file <path> sets details.items from an ActionItem[] or a batch file
+#   {items:[…], groups:[…]}: title->label, summary|why->detail (<=240), groups->group,
+#   requires|depends_on->requires; unknown keys dropped, invalid rows warned and skipped,
+#   more than 50 items or unparseable JSON exits 2.
+# --outcome read|work|execute posts the declared outcome; --execution / --execution-file
+#   posts a bounded-action proposal (JSON object with a description or kind).
+# --primary-ref kind:id[=label] adds one ref with primary:true, placed first in refs and
+#   counted toward the 10-ref limit; a second --primary-ref exits 2.
 
 # Articles (private Orbit documents, not a public blog)
 orbit article create --title "Draft"
