@@ -159,7 +159,7 @@ Global flags: `--json`, `--file`, `--stdin`, `--text`. Exit codes: `0` ok, `1` e
 `orbit metrics` and `orbit report` also use `4` (`report_finalized`, `request_done`, `request_cancelled`) and `5` (`not_found`) — see [Metrics and the Daily Report](#metrics-and-the-daily-report).
 
 The canonical version of this guide is the `orbit` skill that Orbit's onboarding installs
-(`orbit-bridge/skills/orbit/SKILL.md`, version 2.0.0); this section mirrors its routing block
+(`orbit-bridge/skills/orbit/SKILL.md`, version 2.2.0); this section mirrors its routing block
 verbatim, and worked delivery examples live in `skills/orbit/references/scenarios.md`.
 
 <!-- orbit-routing:start -->
@@ -381,6 +381,10 @@ orbit metrics pause|resume|retire <group-id|group-slug>
   verified-reading rule; retiring keeps all history.
 
 ### The Daily Report
+
+In Orbit the report appears in Feed and under Daily report in the menu. The platform assembles
+it from the stored measurements and observations; an agent may add the day's narrative with
+`orbit report publish`. Nothing is ever shown as a number the workspace does not have.
 
 ```bash
 orbit report show [YYYY-MM-DD] [--json]      # one day; no date = today in the workspace timezone
