@@ -1,36 +1,84 @@
 # orbit-cli
 
-Universal command-line interface for [Orbit](https://github.com/kenmazaika/orbit-blog) — a private,
-object-backed workspace for documents, artifacts, inbox decisions, and agent collaboration.
+`orbit` is the command-line client for [Orbit](https://orbit.notesfromtheloop.com) — a workspace for
+agent-assisted work: a **Feed** of dispatches and observations, an **Inbox** for messages and
+decisions, **Work** sessions, **Artifacts** with revision history, **Files** with folders and
+versions, and a **Daily Report** assembled from tracked metrics.
 
-It talks only to the Orbit HTTP API (`/api/v1`). It has no database driver, no vault dependency, and no
-built-in agent runtime: agents are attached through adapters (OpenClaw is the first one).
+It talks only to the Orbit HTTP API (`/api/v1`). It has no database driver, no vault dependency, and
+no built-in agent runtime: it is agent-agnostic and is used from OpenClaw, Hermes, or any
+shell-capable agent. The local runner that connects an agent to Orbit is the separate
+[`orbit-bridge`](https://github.com/kenmazaika/orbit-bridge) repository — see
+[Agents and the Bridge](#agents-and-the-bridge).
+
+## Editions
+
+Orbit ships in two editions; the CLI works against either one through the base URL you log in to.
+
+| Edition | Where | Notes |
+| --- | --- | --- |
+| **Orbit Cloud** (hosted) | <https://orbit.notesfromtheloop.com> | Private beta, invitation only. Adds hosted sign-in, invitations and multi-tenancy. |
+| **Self-hosted** | [`kenmazaika/orbit`](https://github.com/kenmazaika/orbit) | The same workspace and `/api/v1` API on your own Cloudflare account, behind one shared password and a single default workspace. Deploy steps are in that repository's README. |
+
+Hosted auth, invitations, tenant isolation and the cloud-only migrations live in a separate private
+repository; they are not in the public core repository. The CLI targets the shared `/api/v1` object
+API, so every command below works in both editions.
 
 ## Install
 
+The CLI is a single Node script with no dependencies. `install.sh` resolves a Node that satisfies
+the engine requirement (22.12+), pins its absolute path, and writes a wrapper at
+`~/.local/bin/orbit`:
+
 ```bash
-git clone https://github.com/kenmazaika/orbit-cli.git
-cd orbit-cli
-./install.sh          # symlinks orbit into ~/.local/bin
+git clone https://github.com/kenmazaika/orbit-cli.git ~/orbit-cli
+~/orbit-cli/install.sh
 orbit --help
+orbit --version       # → orbit 0.2.0
 ```
 
-Requires Node 22+.
+- **Requires Node 22.12 or newer** (the Bridge only needs 20+, the CLI needs 22.12+). `install.sh`
+  searches `node` on `PATH`, `~/.local/bin`, `~/.npm-global/bin`, Hermes' bundled node, nvm and
+  `/usr/local/bin`; set `ORBIT_NODE_BIN=/abs/path/to/node` to choose explicitly. It exits 1 and
+  installs nothing if no suitable node is found.
+- `install.sh` writes into `~/.local/bin`; set `ORBIT_BIN_DIR` to install elsewhere. If that
+  directory is not on your `PATH`, either call `~/.local/bin/orbit` or add it to `PATH`.
+- This is the same install the hosted pairing instruction runs (pairing STEP 5), so no npm publish
+  or global install is involved.
 
 ## Connect
 
 ```bash
-orbit login --url https://orbit.example.com --token "$ORBIT_TOKEN"
+orbit login --url https://orbit.notesfromtheloop.com --token "$KEY"
 orbit status
+orbit config show       # prints the config path, base URL and token source (token masked)
 ```
 
-The token is stored in `~/.config/orbit/config.json` (mode 0600). Override with `ORBIT_URL` and
-`ORBIT_TOKEN`, or point `ORBIT_CONFIG` at another file. Tokens are workspace-scoped; the server derives the
-workspace from the token, never from the request body.
+`$KEY` is the workspace-scoped credential: the runner key (`orb_live_…`) redeemed from a pairing
+token, or an API token minted for the workspace. It is stored in `~/.config/orbit/config.json`
+(mode 0600). `ORBIT_URL` and `ORBIT_TOKEN` override the saved values for one shell; point
+`ORBIT_CONFIG` at another file to keep separate profiles.
+
+- `ORBIT_TOKEN` **in a shell environment outranks the saved token** — a stale export is the usual
+  cause of a sudden 401. `orbit config show` reports which source was used, and the 401 message
+  names `ORBIT_TOKEN` when it shadows the config.
+- Tokens are workspace-scoped; the server derives the workspace from the token, never from the
+  request body.
+- `orbit login` only writes the base URL and token. It needs no network call.
+
+For a self-hosted workspace, use that Worker's URL as `--url` and the token configured in that
+deployment (see the [core README](https://github.com/kenmazaika/orbit)).
 
 ## Commands
 
 ```bash
+# Session and lookup
+orbit login --url <base> --token <token>
+orbit status
+orbit config show
+orbit --version | orbit version --json   # `orbit <semver>`; metrics needs orbit >= 0.2.0
+orbit resolve <id>                       # any copied Orbit id: object, fld_…, file_…, work_…, inbox item, artifact slug
+
 # Folders and files (an agent handed a folder id starts here)
 orbit files ls [<folder-id|path>] [--sort name|updated|manual]
 orbit files get <folder-id|path> [--depth N]
@@ -74,6 +122,7 @@ orbit inbox update <id> --ref artifact:posts="Read the post"   # replace refs; -
 orbit inbox list [--status open|closed] [--json]
 orbit inbox show <id> --json
 orbit inbox respond <id> --choice "Option A" [--text "why"]
+orbit inbox submit <id> --choice "Option A" [--text "why"]   # alias of respond
 orbit inbox close <id>
 
 # The Inbox → Files notification workflow
@@ -99,11 +148,21 @@ orbit inbox send --title "Approve batch 1" --kind approval-batch --items-file ba
 # --primary-ref kind:id[=label] adds one ref with primary:true, placed first in refs and
 #   counted toward the 10-ref limit; a second --primary-ref exits 2.
 
-# Articles (private Orbit documents, not a public blog)
-orbit article create --title "Draft"
-orbit article publish --id <id> --file draft.md
-orbit article revise <id> --file revised.md
-orbit article feedback <id> --text "..."
+# Dispatches (the Feed — informational updates and reports)
+orbit dispatch publish <file|-> --title "Morning report — 30 December" --slug 2026-12-30 \
+  --summary "..." [--tag "Daily report"] [--source <url>] [--draft]
+orbit dispatch publish <file|-> ... --draft     # create as a draft (alias: orbit dispatch create)
+orbit dispatch list [--status published|draft|archived] [--limit N] [--json]
+orbit dispatch show <id-or-slug> [--json]
+orbit dispatch revise <id-or-slug> <file|-> [--expected-revision <rev-id>]
+orbit dispatch archive <id-or-slug>
+
+# Work sessions (read-only here; sessions are created from the product UI or the API)
+orbit work list [--json]
+orbit work show <work-session-id> [--json]
+
+# `orbit article …` is a compatibility alias of `orbit dispatch …` (article publish →
+# dispatch publish, article revise → dispatch revise). New work should use `dispatch`.
 
 # Agent actions
 orbit actions pending --json
@@ -159,8 +218,10 @@ Global flags: `--json`, `--file`, `--stdin`, `--text`. Exit codes: `0` ok, `1` e
 `orbit metrics` and `orbit report` also use `4` (`report_finalized`, `request_done`, `request_cancelled`) and `5` (`not_found`) — see [Metrics and the Daily Report](#metrics-and-the-daily-report).
 
 The canonical version of this guide is the `orbit` skill that Orbit's onboarding installs
-(`orbit-bridge/skills/orbit/SKILL.md`, version 2.2.0); this section mirrors its routing block
-verbatim, and worked delivery examples live in `skills/orbit/references/scenarios.md`.
+([`orbit-bridge/skills/orbit/SKILL.md`](https://github.com/kenmazaika/orbit-bridge/blob/master/skills/orbit/SKILL.md);
+the version is in its front matter); the block below mirrors its routing block verbatim, and
+worked delivery examples live in
+[`skills/orbit/references/scenarios.md`](https://github.com/kenmazaika/orbit-bridge/blob/master/skills/orbit/references/scenarios.md).
 
 <!-- orbit-routing:start -->
 ## Where output goes
@@ -192,6 +253,31 @@ habits are preferences, not policy.
 - One result, one home: if the report lives in Files, the Inbox item links it and it is not
   also an Artifact.
 <!-- orbit-routing:end -->
+
+## Delivering work from an agent
+
+Three common deliveries, using the CLI an agent already has on the machine:
+
+```bash
+# 1. A finished package in Files, announced by one short Inbox item
+orbit files push ./sprint-report.pdf fld_0123456789abcdef --json      # prints the file id
+orbit inbox send --title "Sprint complete" --text "The report is ready." \
+  --ref file:file_0123456789abcdef="View sprint report"
+
+# 2. A morning Dispatch on the Feed (informational, no action needed)
+orbit dispatch publish 2026-12-30.md --slug 2026-12-30 \
+  --title "Morning report — Wednesday 30 December 2026" \
+  --summary "Headline of the day" --tag "Daily report"
+
+# 3. A tracked reading, then a look at the Daily Report assembled from it
+orbit metrics measure met_… --value 1284 --period 2026-12-27 --status ok --source "X API"
+orbit report show 2026-12-30 --json
+```
+
+An agent asked to set up tracking follows the workflow in
+[Metrics and the Daily Report](#metrics-and-the-daily-report): read what already exists, track a
+group, add 3–5 real metrics, record real readings, and report obstacles as `needs_access` rather
+than estimating a value.
 
 ## Folders and files
 
@@ -466,24 +552,58 @@ can never read another workspace's evaluation data.
   unknowns from a `human-preference` export. Use `--dataset diagnostic` to inspect those records.
   `--include-behavioral` adds behavioral observations as a separate `record_kind`, never as labels.
 
-## Agent bridge
+## Agents and the Bridge
 
-`orbit bridge run` is a transport shell; execution is an adapter. Set `ORBIT_BRIDGE_SCRIPT` or pass
-`--script` to a Node module that exports the agent loop. The bridge in the reference deployment:
+Orbit's supported integration model:
 
-- polls `GET /api/v1/agent/actions` every 2 s;
-- claims an action transactionally (`POST .../claim`) with a lease;
-- dispatches to an agent runtime;
-- reports `progress`, then `complete` or `fail`;
-- never runs two consumers for the same queue.
+- **OpenClaw and Hermes are first-class.** The separate
+  [`orbit-bridge`](https://github.com/kenmazaika/orbit-bridge) repository is the local runner and
+  ships the adapters: `agent-openclaw.mjs` (runs the turn in OpenClaw's own workspace via
+  `openclaw agent exec --json`) and `agent-hermes.mjs` (runs `hermes -z "<prompt>" --cli` in the
+  Hermes workspace). The Bridge polls `GET /api/v1/agent/actions`, claims an action transactionally
+  (`POST .../claim`) with a lease, dispatches it to the agent runtime, reports `progress`, then
+  `complete` or `fail`, and never runs two consumers for the same queue.
+- **Other shell-capable agents** use the Bridge's process contract: `ORBIT_AGENT_CMD` is any command
+  that reads the task prompt on **stdin** and prints one **JSON object** on **stdout**. A runtime
+  that cannot answer a prompt in one shot needs a small wrapper script. Native adapters are not
+  promised for other runtimes.
+- **This CLI is transport-agnostic.** It calls `/api/v1` directly, so an agent can use it for Files,
+  Inbox, Dispatches, metrics and the Daily Report without the Bridge running.
+- **`orbit bridge status` / `orbit bridge run` are legacy helpers** for the original artifact-review
+  runner, not the reference Bridge. `status` reads `/api/v1/agent/actions` and prints the pending
+  count; its `service` field is a fixed name and its `state` is always `unknown` (it inspects no
+  local service). `run --script <module.mjs>` spawns a Node adapter module with `ORBIT_BASE` and
+  `ORBIT_ARTIFACT_BRIDGE_TOKEN` in its environment; pass `--script` explicitly. To run the reference
+  Bridge, install [`orbit-bridge`](https://github.com/kenmazaika/orbit-bridge) as a service — its
+  README documents `install-service.sh` and readiness checks.
+- **Access is outbound only.** The Bridge makes outbound HTTPS calls to Orbit and opens no inbound
+  ports. Its credential is a workspace-scoped runner key, and onboarding installs the `orbit`
+  guidance skill only when a skill of that name is absent (existing skills, memory and agent config
+  are left alone).
 
-The Orbit API is authoritative: D1 stores actions, leases, revisions, and events. A dropped connection loses
-nothing; pending work is still there on reconnect.
+The Orbit API is authoritative: D1 stores actions, leases, revisions, and events. A dropped connection
+loses nothing; pending work is still there on reconnect.
 
 ## Self-hosting
 
-Deploy the Orbit Worker + D1 (see the Orbit application repo), mint a scoped agent token, then point the CLI
-at your URL. The CLI has no personal paths and no OpenClaw-specific requirement; OpenClaw is one adapter.
+Self-hosted Orbit is the Worker + D1 (plus R2 for Files blobs) from the
+[core repository](https://github.com/kenmazaika/orbit); its README documents the deploy steps, the
+password gate and the static credentials (`ORBIT_ARTIFACT_BRIDGE_TOKEN`, `ORBIT_INBOX_TOKEN`). Point
+the CLI at it with `orbit login --url <your-worker-url> --token <token>`. No CLI command is tied to
+Orbit Cloud or to a particular agent runtime: the same commands run against either edition.
+
+## Documentation
+
+- Orbit core repository (API, self-hosted deploy, object and metrics docs):
+  <https://github.com/kenmazaika/orbit>
+- Bridge and agent adapters: <https://github.com/kenmazaika/orbit-bridge>
+- Product walkthrough (6 minutes): <https://www.youtube.com/watch?v=Q5zsygIY1rw>
+- Routing guide — which Orbit surface an outcome belongs on:
+  <https://github.com/kenmazaika/orbit/blob/main/docs/agent-routing.md>
+- Worked agent delivery examples:
+  <https://github.com/kenmazaika/orbit-bridge/blob/master/skills/orbit/references/scenarios.md>
+- The `orbit` guidance skill (canonical routing and metrics guidance):
+  <https://github.com/kenmazaika/orbit-bridge/blob/master/skills/orbit/SKILL.md>
 
 ## Security
 
