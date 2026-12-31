@@ -218,9 +218,8 @@ Global flags: `--json`, `--file`, `--stdin`, `--text`. Exit codes: `0` ok, `1` e
 `orbit metrics` and `orbit report` also use `4` (`report_finalized`, `request_done`, `request_cancelled`) and `5` (`not_found`) — see [Metrics and the Daily Report](#metrics-and-the-daily-report).
 
 The canonical version of this guide is the `orbit` skill that Orbit's onboarding installs
-([`orbit-bridge/skills/orbit/SKILL.md`](https://github.com/kenmazaika/orbit-bridge/blob/master/skills/orbit/SKILL.md);
-the version is in its front matter); the block below mirrors its routing block verbatim, and
-worked delivery examples live in
+([`orbit-bridge/skills/orbit/SKILL.md`, version 2.3.0](https://github.com/kenmazaika/orbit-bridge/blob/master/skills/orbit/SKILL.md));
+the block below mirrors its routing block verbatim, and worked delivery examples live in
 [`skills/orbit/references/scenarios.md`](https://github.com/kenmazaika/orbit-bridge/blob/master/skills/orbit/references/scenarios.md).
 
 <!-- orbit-routing:start -->
