@@ -1,6 +1,6 @@
 {
   "name": "orbit-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Universal CLI for Orbit — objects, artifacts, inbox decisions, articles, and agent actions.",
   "type": "module",
   "bin": { "orbit": "./src/orbit.mjs" },

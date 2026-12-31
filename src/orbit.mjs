@@ -8,7 +8,49 @@ import { join, dirname, basename, resolve as resolvePath, relative, sep } from '
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-const VERSION = '0.1.0';
+// The CLI version is the version the bridge reports to Orbit in its readiness handshake
+// (`cli_version`) and the number the agent instruction's `orbit --version` check reads
+// (B01 ON §4.2 step 0b; M-11). `--version` prints one machine-readable line: `orbit <semver>`.
+// METRICS_MIN_VERSION is the first CLI version that ships `orbit metrics` and `orbit report`;
+// the bridge should report `metrics_support: true` only when its installed CLI satisfies it
+// (see `supportsMetrics`), and the UI hides the setup form below it.
+export const VERSION = '0.2.0';
+export const METRICS_MIN_VERSION = '0.2.0';
+export const CAPABILITIES = Object.freeze(['metrics', 'report']);
+
+function parseSemver(value) {
+  const text = String(value ?? '').trim().replace(/^orbit\s+/i, '').replace(/^v/, '');
+  const match = text.match(/^(\d+)\.(\d+)\.(\d+)/);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+/** Compare two versions; -1, 0 or 1. Unparseable versions sort below every real one. */
+export function compareVersions(a, b) {
+  const pa = parseSemver(a) || [-1, -1, -1];
+  const pb = parseSemver(b) || [-1, -1, -1];
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/** True when the CLI at `version` has the `metrics`/`report` commands (M-11 readiness check). */
+export function supportsMetrics(version) {
+  return parseSemver(version) !== null && compareVersions(version, METRICS_MIN_VERSION) >= 0;
+}
+
+function printVersion(flags) {
+  if (flags.json) {
+    console.log(JSON.stringify({
+      name: 'orbit-cli', version: VERSION, metrics_min_version: METRICS_MIN_VERSION,
+      capabilities: CAPABILITIES, supports_metrics: supportsMetrics(VERSION),
+    }, null, 2));
+    return 0;
+  }
+  console.log(`orbit ${VERSION}`);
+  return 0;
+}
+
 const CONFIG = process.env.ORBIT_CONFIG || join(homedir(), '.config', 'orbit', 'config.json');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -167,8 +209,11 @@ function printHelp() {
     '  orbit work list|show <id>\n' +
     '  orbit actions pending|claim|progress|complete|fail\n' +
     '  orbit eval status|batch|item|pair|resume|splits|pending|completed|label|export\n' +
+    '  orbit metrics list|show|track|metric-add|measure|observe|pause|resume|retire|request|request-retry\n' +
+    '  orbit report show [YYYY-MM-DD]|history [--limit N]|publish --summary "..." --sections file.json\n' +
     '  orbit watch [--object <id>] [--interval 2]\n' +
-    '  orbit bridge run|status\n\n' +
+    '  orbit bridge run|status\n' +
+    '  orbit --version | orbit version --json   (prints `orbit <semver>`; metrics needs orbit >= 0.2.0)\n\n' +
     'Where it goes: use the lightest-weight Orbit surface that fits the task; ordinary requests\n' +
     '  stay in chat. Files = one folder home per piece of work, with 00-START-HERE.md; Inbox = a\n' +
     '  real decision (one atomic item or one meaningful grouping) or the single completion notice,\n' +
@@ -177,7 +222,7 @@ function printHelp() {
     '  copies. One result becomes one Orbit object - never the same result in two places.\n' +
     '  Personal delivery habits are preferences, not policy.\n' +
     '  Full guide: the `orbit` skill (orbit-bridge skills/orbit/SKILL.md, versioned).\n\n' +
-    'Flags: --json  --file  --stdin  --text');
+    'Flags: --json  --file  --stdin  --text   (metrics/report: --json -|<file> reads JSON input as well as printing JSON)');
 }
 
 // Positional ids and value flags are validated before any body is built or any request is
@@ -1456,16 +1501,613 @@ async function runFiles(c, cmd, rest, flags) {
   return handler(c, rest, flags);
 }
 
+// ------------------------------------------------------------------ metrics ---
+// `orbit metrics` and `orbit report` — the Baijie metric platform (B01 IA §6.1–§6.2).
+// The CLI is a thin client over the /api/v1 contract: it validates its own arguments
+// before any request, sends the API's shapes unchanged, and never invents a status.
+// Derived state (display_status, status_label, stale) is read from the server; a
+// measurement's value is JSON null for every non-`ok` status and `0` only when the
+// number really is zero (MR §3 invariant 1). Exit codes: 0 ok, 1 error, 2 usage,
+// 3 auth, 4 conflict (report_finalized / request_done / request_cancelled),
+// 5 not_found (unknown id or foreign workspace).
+
+export const METRIC_UNITS = Object.freeze(['count', 'currency', 'percent', 'rating', 'duration', 'position', 'number']);
+export const METRIC_WINDOW_KINDS = Object.freeze(['snapshot', 'day', 'trailing_days', 'month_to_date']);
+export const MEASUREMENT_STATUSES = Object.freeze(['ok', 'unknown', 'unavailable', 'failed']);
+const OBSERVATION_STATUSES = Object.freeze(['ok', 'partial', 'needs_access', 'failed']);
+const METRIC_MARK_STATUSES = Object.freeze(['ok', 'unknown', 'unavailable', 'failed', 'needs_access']);
+
+const METRICS_USAGE = 'usage: orbit metrics list|show|track|metric-add|measure|observe|pause|resume|retire|request|request-retry [--json]';
+const REPORT_USAGE = 'usage: orbit report show [YYYY-MM-DD]|history [--limit N]|publish --summary "..." --sections file.json';
+
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isDateOnly(value) {
+  if (typeof value !== 'string' || !DATE_ONLY_RE.test(value)) return false;
+  const t = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === value;
+}
+
+function addDays(dateStr, delta) {
+  return new Date(Date.parse(`${dateStr}T00:00:00Z`) + delta * 86400000).toISOString().slice(0, 10);
+}
+
+function todayLocalDate(now = new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/** Calendar date of `now` in an IANA timezone, or null when the zone is unusable. */
+function dateInTimeZone(now, timezone) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(now);
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    return y && m && d ? `${y}-${m}-${d}` : null;
+  } catch { return null; }
+}
+
+/**
+ * "Today" for a Daily Report is the workspace's calendar date, not the machine's: the
+ * server assembles today in the workspace timezone (UTC until a workspace sets one), so a
+ * CLI on a laptop in another zone must not ask for yesterday or tomorrow. Group rows carry
+ * the workspace timezone copied at creation (IA §4.1), so /metrics/desired answers it
+ * without a new endpoint. No groups yet -> the machine's local date (the call fails as
+ * not_found either way, honestly).
+ */
+async function workspaceReportDate(c) {
+  try {
+    const data = await c.get('/metrics/desired');
+    for (const g of data.groups || []) {
+      if (g && typeof g.timezone === 'string' && g.timezone) {
+        const date = dateInTimeZone(new Date(), g.timezone);
+        if (date) return date;
+      }
+    }
+  } catch (e) {
+    if (e.status === 401) throw e;
+  }
+  return todayLocalDate();
+}
+
+function numberFlag(flags, key, what) {
+  const raw = flags[key];
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !raw.trim()) fail(`${what}: --${key} needs a number`, 2);
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n)) fail(`${what}: --${key} must be a number (got ${JSON.stringify(raw)})`, 2);
+  return n;
+}
+
+function intFlag(flags, key, what) {
+  const raw = flags[key];
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !/^-?\d+$/.test(raw.trim())) fail(`${what}: --${key} must be a whole number (got ${JSON.stringify(raw)})`, 2);
+  return Number(raw.trim());
+}
+
+/** Repeatable flag values kept verbatim (no comma splitting — a sentence may contain commas). */
+function repeatableValues(flags, key) {
+  const raw = flags[key] === undefined ? [] : Array.isArray(flags[key]) ? flags[key] : [flags[key]];
+  for (const v of raw) if (typeof v !== 'string' || !v.trim()) fail(`--${key} needs a value`, 2);
+  return raw.map((v) => v.trim());
+}
+
+/** Read JSON from a path or `-` (stdin). Used by `--json -`/`--json <file>` and `--sections`. */
+function readJsonSource(source, what) {
+  const path = String(source ?? '').trim();
+  if (!path) fail(`${what} needs a file path or - for stdin`, 2);
+  let raw;
+  try { raw = path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8'); }
+  catch (e) { fail(`${what}: cannot read ${path === '-' ? 'stdin' : path} (${e.code || e.message})`, 2); }
+  if (!raw.trim()) fail(`${what}: ${path === '-' ? 'stdin' : path} is empty`, 2);
+  try { return JSON.parse(raw); } catch { fail(`${what}: ${path === '-' ? 'stdin' : path} must be valid JSON`, 2); }
+}
+
+/**
+ * `--json -` / `--json <file>` is JSON INPUT (and still selects JSON output); a bare
+ * `--json` is the usual output flag. Keeps one flag for "machine mode" without inventing
+ * a second one for the metrics/report commands.
+ */
+function jsonInputFlag(flags, { what, expect = 'object' } = {}) {
+  if (typeof flags.json !== 'string') return undefined;
+  const value = readJsonSource(flags.json, `${what}: --json`);
+  const isObject = value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (expect === 'object' && !isObject) fail(`${what}: --json input must be a JSON object`, 2);
+  if (expect === 'array' && !Array.isArray(value)) fail(`${what}: --json input must be a JSON array`, 2);
+  return value;
+}
+
+function metricsError(e, flags) {
+  if (!e || e.status === undefined || e.status === 401) throw e;
+  const code = e.code || 'error';
+  if (flags.json && e.data && typeof e.data === 'object') console.log(JSON.stringify(e.data, null, 2));
+  if (code === 'active_requires_verified_reading') {
+    fail('active_requires_verified_reading — the server keeps a group in setup until a verified `ok` measurement exists. Record a real reading (orbit metrics measure) and observe again with --status ok.', 1);
+  }
+  if (code === 'human_only') {
+    fail('human_only — setup requests belong to a signed-in person; an agent token cannot create or retry them. Use the UI or a human session token.', 1);
+  }
+  if (e.status === 409) {
+    const hint = code === 'request_done' ? ' (this setup request already finished)' : code === 'request_cancelled' ? ' (this setup request was cancelled)' : '';
+    fail(`${code} — ${e.message}${hint}`, 4);
+  }
+  if (e.status === 404) fail(`not_found — ${e.message}`, 5);
+  fail(`${code} — ${e.message}`, 1);
+}
+
+/** Title for `orbit metrics track "<sentence>"`: drop a leading "track (my)" style phrase. */
+export function deriveTrackTitle(sentence) {
+  const text = String(sentence || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  const stripped = text
+    .replace(/^(please\s+|hey\s+|can you\s+|could you\s+|i want to\s+|i'd like to\s+|help me\s+)+/i, '')
+    .replace(/^(start\s+)?(track(?:ing)?|monitor(?:ing)?|watch(?:ing)?|follow(?:ing)?)\s+(my\s+|our\s+|the\s+)?/i, '')
+    .trim();
+  return stripped || text;
+}
+
+async function lookupMetricDefinition(c, metricId) {
+  // The metric's window kind is required to build a valid measurement row, and the
+  // list route carries each group's metric views. A lookup failure is not fatal: the
+  // caller falls back to its own flags and the POST reports the real error.
+  try {
+    const data = await c.get('/metrics/groups');
+    for (const g of data.groups || []) {
+      for (const m of g.metrics || []) if (m.id === metricId) return m;
+    }
+  } catch (e) {
+    if (e.status === 401) throw e;
+  }
+  return null;
+}
+
+async function metricsList(c, rest, flags) {
+  const data = await c.get('/metrics/groups');
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const groups = data.groups || [];
+  if (!groups.length) { console.log('(no tracked groups)'); return 0; }
+  for (const g of groups) {
+    console.log([g.id, g.slug, g.display_status, g.status_label || '', `${g.working_metrics ?? 0}/${g.total_metrics ?? 0}`, g.title].join('\t'));
+  }
+  return 0;
+}
+
+async function metricsShow(c, rest, flags) {
+  const ref = requiredId(rest[0], 'usage: orbit metrics show <group-id|group-slug> [--json]');
+  const data = await c.get(`/metrics/groups/${encodeURIComponent(ref)}`);
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const g = data.group || {};
+  console.log(`group\t${g.id}\t${g.slug}\t${g.display_status}\t${g.status_label || ''}`);
+  console.log(`title\t${g.title}`);
+  console.log(`lifecycle\t${g.lifecycle_intent}\t${g.collection_cadence}\tcollect=${g.collection_time || '-'}\t${g.timezone || '-'}\treport=${g.include_in_report ? 'included' : 'hidden'}`);
+  if (g.observation) console.log(`observed\t${g.observation.status}\t${g.observation.observed_at}\tfresh=${Boolean(g.observation.fresh)}`);
+  if (g.attention?.line) console.log(`attention\t${g.attention.line}`);
+  for (const need of g.observation?.needs || []) console.log(`needs\t${need}`);
+  for (const m of data.metrics || []) {
+    const value = m.value === null || m.value === undefined ? 'null' : m.value;
+    const period = m.latest ? `${m.latest.period_start}..${m.latest.period_end}` : '-';
+    console.log(`metric\t${m.id}\t${m.key}\t${m.label}\t${m.status}\tvalue=${value}\t${m.unit}\t${m.window_kind}${m.window_days ? `:${m.window_days}` : ''}\tperiod=${period}\tsource=${m.latest?.source || m.source || '-'}\tcollected=${m.collected_at || '-'}`);
+  }
+  return 0;
+}
+
+async function metricsTrack(c, rest, flags) {
+  const usage = 'usage: orbit metrics track "<natural language>" [--title <title>] [--purpose <words>] [--slug <slug>] [--request <req-id>] [--json]';
+  const sentence = rest.join(' ').trim();
+  const titleFlag = textFlag(flags, 'title', 'metrics track');
+  const purposeFlag = textFlag(flags, 'purpose', 'metrics track');
+  const slug = textFlag(flags, 'slug', 'metrics track');
+  const requestId = textFlag(flags, 'request', 'metrics track') ?? textFlag(flags, 'id', 'metrics track');
+  const title = titleFlag || deriveTrackTitle(sentence);
+  if (!title) fail(usage, 2);
+  const body = { title };
+  const purpose = purposeFlag || sentence;
+  if (purpose) body.purpose = purpose;
+  if (slug) body.slug = slug;
+  if (requestId) body.request_id = requestId;
+  const data = await c.post('/metrics/groups', body);
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const g = data.group || {};
+  console.log(`group\t${g.id}\t${g.slug}\t${g.title}\t${g.display_status || ''}${data.existing ? '\texisting' : ''}`);
+  if (data.existing) console.error(`orbit: existing group matched by title/slug — nothing new was created (${g.id})`);
+  return 0;
+}
+
+async function metricsMetricAdd(c, rest, flags) {
+  const usage = 'usage: orbit metrics metric-add <group-id|slug> --key <key> --label <label> --unit <unit> --window <window> [--window-days N] [--json]';
+  const groupRef = requiredId(rest[0], usage);
+  const what = 'metrics metric-add';
+  const key = requiredFlag(flags, 'key', what);
+  const label = requiredFlag(flags, 'label', what);
+  const unit = requiredFlag(flags, 'unit', what).toLowerCase();
+  if (!METRIC_UNITS.includes(unit)) fail(`${what}: --unit must be one of ${METRIC_UNITS.join(', ')}`, 2);
+  const window = requiredFlag(flags, 'window', what).toLowerCase();
+  if (!METRIC_WINDOW_KINDS.includes(window)) fail(`${what}: --window must be one of ${METRIC_WINDOW_KINDS.join(', ')}`, 2);
+  const windowDays = intFlag(flags, 'window-days', what);
+  if (window === 'trailing_days' && windowDays === undefined) fail(`${what}: --window trailing_days needs --window-days N`, 2);
+  if (window !== 'trailing_days' && windowDays !== undefined) fail(`${what}: --window-days is only valid with --window trailing_days`, 2);
+  if (windowDays !== undefined && windowDays < 1) fail(`${what}: --window-days must be a positive integer`, 2);
+
+  const body = { key, label, unit, window_kind: window };
+  if (windowDays !== undefined) body.window_days = windowDays;
+  const optional = {
+    currency: textFlag(flags, 'currency', what),
+    unit_label: textFlag(flags, 'unit-label', what),
+    source: textFlag(flags, 'source', what),
+    source_url: textFlag(flags, 'source-url', what),
+    comparison: textFlag(flags, 'comparison', what),
+    direction: textFlag(flags, 'direction', what),
+    next_step: textFlag(flags, 'next-step', what),
+    notes: textFlag(flags, 'notes', what),
+    precision: intFlag(flags, 'precision', what),
+    freshness_hours: numberFlag(flags, 'freshness-hours', what),
+  };
+  for (const [k, v] of Object.entries(optional)) if (v !== undefined) body[k] = v;
+  if (flags.glance) body.glance = true;
+  if (flags['no-report']) body.include_in_report = false;
+  const rules = jsonFlagSource(flags, 'attention-rules', 'attention-rules-file', what);
+  if (rules !== undefined) {
+    if (!Array.isArray(rules)) fail(`${what}: --attention-rules must be a JSON array`, 2);
+    body.attention_rules = rules;
+  }
+
+  const data = await c.post(`/metrics/groups/${encodeURIComponent(groupRef)}/metrics`, body);
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const m = data.metric || {};
+  console.log(`metric\t${m.id}\t${m.key}\t${m.label}\t${m.unit}\t${m.window_kind}${m.window_days ? `:${m.window_days}` : ''}\t${m.status || ''}${data.existing ? '\texisting' : ''}`);
+  if (data.existing) console.error(`orbit: existing metric matched on key — nothing new was created (${m.id})`);
+  return 0;
+}
+
+async function buildMeasurementItem(c, metricId, flags) {
+  const what = 'metrics measure';
+  const rawStatus = flags.status === undefined
+    ? (flags.value !== undefined ? 'ok' : undefined)
+    : (typeof flags.status === 'string' ? flags.status.trim().toLowerCase() : '');
+  if (rawStatus === undefined) fail(`${what}: --status is required (${MEASUREMENT_STATUSES.join(', ')})`, 2);
+  if (rawStatus === 'stale') {
+    fail(`${what}: stale is derived from time and never stored — record the reading with --status ok and its real --collected-at; the server decides staleness`, 2);
+  }
+  if (rawStatus === 'needs_access') {
+    fail(`${what}: needs_access is an observation mark, not a measurement status — use: orbit metrics observe <group> --status partial --metric ${metricId}:needs_access`, 2);
+  }
+  if (!MEASUREMENT_STATUSES.includes(rawStatus)) fail(`${what}: --status must be one of ${MEASUREMENT_STATUSES.join(', ')}`, 2);
+
+  // `--value null` (or no --value) is JSON null; `--value 0` is the number zero. They are
+  // never conflated: null requires a non-ok status and a non-ok status requires null.
+  let value = null;
+  if (flags.value !== undefined) {
+    if (typeof flags.value !== 'string' || !flags.value.trim()) fail(`${what}: --value needs a number (0 is a valid value) or null`, 2);
+    const trimmed = flags.value.trim();
+    if (trimmed.toLowerCase() !== 'null') {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n)) fail(`${what}: --value must be a number (got ${JSON.stringify(flags.value)})`, 2);
+      value = n;
+    }
+  }
+  if (rawStatus === 'ok' && value === null) {
+    fail(`${what}: --status ok needs a numeric --value (0 is a valid value; null is only for unknown/unavailable/failed)`, 2);
+  }
+  if (rawStatus !== 'ok' && value !== null) {
+    fail(`${what}: --value ${value} requires --status ok — a non-ok reading has value null (MR §3 invariant 1)`, 2);
+  }
+
+  // Every local check that does not depend on the metric definition runs before the
+  // optional lookup, so an invalid invocation never makes a request.
+  const periodEnd = textFlag(flags, 'period-end', what) ?? textFlag(flags, 'period', what);
+  if (!periodEnd) fail(`${what}: --period YYYY-MM-DD is required (or --period-end)`, 2);
+  if (!isDateOnly(periodEnd)) fail(`${what}: --period must be a valid YYYY-MM-DD date (got ${JSON.stringify(periodEnd)})`, 2);
+  const explicitPeriodStart = textFlag(flags, 'period-start', what);
+  if (explicitPeriodStart !== undefined && !isDateOnly(explicitPeriodStart)) fail(`${what}: --period-start must be a valid YYYY-MM-DD date`, 2);
+
+  const source = textFlag(flags, 'source', what);
+  if (!source) fail(`${what}: --source is required (the named origin, e.g. --source "X API")`, 2);
+  const collectedAt = textFlag(flags, 'collected-at', what) || new Date().toISOString();
+
+  const flagList = repeated(flags, 'flags');
+  let provenance = jsonFlagSource(flags, 'provenance', 'provenance-file', what);
+  if (provenance !== undefined && (provenance === null || typeof provenance !== 'object' || Array.isArray(provenance))) {
+    fail(`${what}: --provenance must be a JSON object`, 2);
+  }
+  const error = textFlag(flags, 'error', what);
+  if (error) provenance = { ...(provenance || {}), error };
+  if (rawStatus === 'failed' && !(provenance && typeof provenance.error === 'string' && provenance.error.trim())) {
+    fail(`${what}: --status failed needs --error "<one-line reason>" (stored as provenance.error)`, 2);
+  }
+
+  // The window kind must match the metric's declaration; when the caller does not state
+  // it, read it from the metric so a trailing-window metric is not mislabelled.
+  let windowKind = textFlag(flags, 'window', what)?.toLowerCase();
+  if (windowKind !== undefined && !METRIC_WINDOW_KINDS.includes(windowKind)) {
+    fail(`${what}: --window must be one of ${METRIC_WINDOW_KINDS.join(', ')}`, 2);
+  }
+  let windowDays = intFlag(flags, 'window-days', what);
+  if (windowDays !== undefined && windowKind !== undefined && windowKind !== 'trailing_days') {
+    fail(`${what}: --window-days is only valid with --window trailing_days`, 2);
+  }
+  if (windowKind === undefined || (windowKind === 'trailing_days' && windowDays === undefined)) {
+    const def = await lookupMetricDefinition(c, metricId);
+    if (def) {
+      if (windowKind === undefined) windowKind = def.window_kind || 'snapshot';
+      if (windowKind === 'trailing_days' && windowDays === undefined && def.window_kind === 'trailing_days' && def.window_days) {
+        windowDays = Number(def.window_days);
+      }
+    }
+  }
+  if (windowKind === undefined) windowKind = 'snapshot';
+  if (windowDays !== undefined && windowKind !== 'trailing_days') {
+    fail(`${what}: --window-days is only valid with --window trailing_days`, 2);
+  }
+  if (windowKind === 'trailing_days') {
+    if (windowDays === undefined) fail(`${what}: --window trailing_days needs --window-days N`, 2);
+    if (!Number.isInteger(windowDays) || windowDays < 1) fail(`${what}: --window-days must be a positive integer`, 2);
+  }
+
+  let periodStart = explicitPeriodStart;
+  if (periodStart === undefined) {
+    if (windowKind === 'trailing_days') periodStart = addDays(periodEnd, -(windowDays - 1));
+    else if (windowKind === 'month_to_date') periodStart = `${periodEnd.slice(0, 8)}01`;
+    else periodStart = periodEnd;
+  }
+
+  const item = {
+    metric_id: metricId, window_kind: windowKind,
+    ...(windowDays !== undefined ? { window_days: windowDays } : {}),
+    period_start: periodStart, period_end: periodEnd,
+    value, status: rawStatus, source, collected_at: collectedAt,
+  };
+  if (flagList.length) item.flags = flagList;
+  if (provenance !== undefined) item.provenance = provenance;
+  return item;
+}
+
+async function metricsMeasure(c, rest, flags) {
+  const usage = 'usage: orbit metrics measure <metric-id> --value <n> --period <YYYY-MM-DD> [--window <kind>] [--window-days N] [--period-start <date>] [--period-end <date>] --status ok|unknown|unavailable|failed --source <source> [--collected-at <iso>] [--error <reason>] [--provenance <json>] [--flags a,b] | orbit metrics measure --json -|<file>';
+  let items;
+  if (typeof flags.json === 'string') {
+    // Bulk mode: a JSON array of measurement items, passed to the API unchanged
+    // (explicit null stays null; retries are idempotent on the period key server-side).
+    const input = readJsonSource(flags.json, 'metrics measure: --json');
+    if (!Array.isArray(input)) fail('metrics measure: --json input must be a JSON array of measurement items', 2);
+    items = input;
+  } else {
+    const metricId = requiredId(rest[0], usage);
+    items = [await buildMeasurementItem(c, metricId, flags)];
+  }
+  const data = await c.post('/metrics/measurements', items);
+  const rejected = Array.isArray(data.rejected) ? data.rejected : [];
+  if (flags.json) console.log(JSON.stringify(data, null, 2));
+  else {
+    console.log(`written=${data.written ?? 0} unchanged=${data.unchanged ?? 0} superseded=${data.superseded ?? 0} rejected=${rejected.length}`);
+    for (const r of rejected) console.log(`rejected\t${r.index}\t${r.reason}`);
+  }
+  if (rejected.length) {
+    fail(`metrics measure: ${rejected.length} measurement(s) rejected (${rejected.map((r) => r.reason).join(', ')})`, 1);
+  }
+  return 0;
+}
+
+async function metricsObserve(c, rest, flags) {
+  const usage = 'usage: orbit metrics observe <group-id|slug> --status ok|partial|needs_access|failed [--needs <text> ...] [--metric <id>:<status>[:note] ...] [--activate] [--note <text>] [--json -] [--json]';
+  const groupRef = requiredId(rest[0], usage);
+  const body = jsonInputFlag(flags, { what: 'metrics observe', expect: 'object' }) || {};
+  const status = (textFlag(flags, 'status', 'metrics observe') || (typeof body.status === 'string' ? body.status.trim() : '')).toLowerCase();
+  if (!status) fail(usage, 2);
+  if (!OBSERVATION_STATUSES.includes(status)) fail(`observe: --status must be one of ${OBSERVATION_STATUSES.join(', ')}`, 2);
+  const out = { ...body, status };
+  const observedAt = textFlag(flags, 'observed-at', 'metrics observe');
+  if (observedAt) out.observed_at = observedAt;
+  else if (out.observed_at === undefined || out.observed_at === null || out.observed_at === '') out.observed_at = new Date().toISOString();
+
+  const needs = repeatableValues(flags, 'needs');
+  if (needs.length) out.needs = needs;
+  const metricFlags = repeatableValues(flags, 'metric');
+  if (metricFlags.length) {
+    const metrics = [];
+    for (const spec of metricFlags) {
+      const parts = spec.split(':');
+      const metricId = (parts[0] || '').trim();
+      const markStatus = (parts[1] || '').trim().toLowerCase();
+      if (!metricId || !METRIC_MARK_STATUSES.includes(markStatus)) {
+        fail(`observe: --metric must be <metric-id>:<${METRIC_MARK_STATUSES.join('|')}>[:note], got ${JSON.stringify(spec)}`, 2);
+      }
+      const note = parts.slice(2).join(':').trim();
+      metrics.push({ metric_id: metricId, status: markStatus, ...(note ? { note } : {}) });
+    }
+    out.metrics = metrics;
+  }
+  const collection = jsonFlagSource(flags, 'collection', 'collection-file', 'metrics observe');
+  if (collection !== undefined) {
+    if (collection === null || typeof collection !== 'object' || Array.isArray(collection)) fail('observe: --collection must be a JSON object', 2);
+    out.collection = collection;
+  }
+  const latest = textFlag(flags, 'latest-measurement-at', 'metrics observe');
+  if (latest) out.latest_measurement_at = latest;
+  const note = textFlag(flags, 'note', 'metrics observe');
+  if (note) out.note = note;
+  // The CLI never forces active: it only forwards lifecycle_intent: active, and the server
+  // accepts it solely with status ok|partial AND a verified ok reading (IA §4.4).
+  const lifecycle = textFlag(flags, 'lifecycle-intent', 'metrics observe');
+  if (lifecycle !== undefined && lifecycle !== 'active') {
+    fail('observe: the only lifecycle value an observation may carry is active (the server refuses anything else)', 2);
+  }
+  if (flags.activate || lifecycle === 'active') out.lifecycle_intent = 'active';
+  if (out.status === 'needs_access' && (!Array.isArray(out.needs) || out.needs.length === 0)) {
+    fail('observe: --status needs_access needs at least one --needs "<what the person must do>"', 2);
+  }
+  const data = await c.post(`/metrics/groups/${encodeURIComponent(groupRef)}/observe`, out);
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const g = data.group || {};
+  console.log(`group\t${g.id}\t${g.display_status || data.display_status || ''}\t${g.status_label || ''}`);
+  if (g.attention?.line) console.log(`attention\t${g.attention.line}`);
+  return 0;
+}
+
+async function metricsLifecycle(c, action, rest, flags) {
+  const intent = { pause: 'paused', resume: 'active', retire: 'retired' }[action];
+  const ref = requiredId(rest[0], `usage: orbit metrics ${action} <group-id|slug> [--json]`);
+  const data = await c.patch(`/metrics/groups/${encodeURIComponent(ref)}`, { lifecycle_intent: intent });
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const g = data.group || {};
+  console.log(`group\t${g.id}\t${g.lifecycle_intent}\t${g.display_status}\t${g.status_label || ''}`);
+  return 0;
+}
+
+function printRequestResult(data, flags) {
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const r = data.request || data;
+  const id = r.request_id || r.id;
+  console.log(`request\t${id}\t${r.status}\t${r.transport || '-'}${data.existing ? '\texisting' : ''}${r.action_id ? `\taction=${r.action_id}` : ''}`);
+  if (r.instruction) console.log(r.instruction);
+  return 0;
+}
+
+async function metricsRequest(c, rest, flags) {
+  const prompt = rest.join(' ').trim();
+  if (!prompt) fail('usage: orbit metrics request "<what you want to track>" [--json]', 2);
+  return printRequestResult(await c.post('/metrics/requests', { prompt }), flags);
+}
+
+async function metricsRequestRetry(c, rest, flags) {
+  const id = requiredId(rest[0], 'usage: orbit metrics request-retry <request-id> [--json]');
+  return printRequestResult(await c.post(`/metrics/requests/${encodeURIComponent(id)}/retry`, {}), flags);
+}
+
+async function runMetrics(c, cmd, rest, flags) {
+  if (!cmd) fail(METRICS_USAGE, 2);
+  const table = {
+    list: metricsList, show: metricsShow, track: metricsTrack, 'metric-add': metricsMetricAdd,
+    measure: metricsMeasure, observe: metricsObserve,
+    pause: (cc, r, f) => metricsLifecycle(cc, 'pause', r, f),
+    resume: (cc, r, f) => metricsLifecycle(cc, 'resume', r, f),
+    retire: (cc, r, f) => metricsLifecycle(cc, 'retire', r, f),
+    request: metricsRequest, 'request-retry': metricsRequestRetry,
+  };
+  const handler = table[cmd];
+  if (!handler) fail(`unknown metrics command: ${cmd}\n${METRICS_USAGE}`, 2);
+  try {
+    return await handler(c, rest, flags);
+  } catch (e) {
+    metricsError(e, flags);
+  }
+}
+
+// ------------------------------------------------------------------- report ---
+// `orbit report` — the Daily Report contract (`/api/v1/reports`, IA §6.1/§6.2).
+
+async function reportShow(c, rest, flags) {
+  const usage = 'usage: orbit report show [YYYY-MM-DD] [--json]';
+  const arg = rest[0] !== undefined ? String(rest[0]).trim() : '';
+  const date = arg || await workspaceReportDate(c);
+  if (!isDateOnly(date)) fail(`${usage} — date must be YYYY-MM-DD (got ${JSON.stringify(arg)})`, 2);
+  const data = await c.get(`/reports/${encodeURIComponent(date)}`);
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const r = data.report || {};
+  console.log(`report\t${r.report_date}\t${r.headline}\t${r.finalized_at ? 'finalized' : 'draft'}\t${r.finalized_at || r.generated_at || '-'}`);
+  if (r.summary) console.log(`summary\t${r.summary}`);
+  if (r.attention_state) console.log(`attention\t${r.attention_state}\t${(r.attention || []).length} item(s)`);
+  for (const card of r.glance || []) {
+    const value = card.value === null || card.value === undefined ? (card.display_value || 'null') : card.display_value ?? card.value;
+    console.log(`glance\t${card.label}\t${value}\t${card.period_label || ''}\t${card.group_id || ''}`);
+  }
+  for (const g of r.groups || []) {
+    console.log(`group\t${g.group_id}\t${g.display_status}\t${g.status_label || ''}\t${g.title}`);
+    if (g.needs_attention) console.log(`needs_attention\t${g.group_id}\t${g.needs_attention}`);
+    for (const m of g.metrics || []) {
+      const value = m.value === null || m.value === undefined ? 'null' : m.value;
+      console.log(`metric\t${m.metric_id}\t${m.label}\t${m.status}\tvalue=${value}\t${m.display_value || ''}\t${m.period_label || ''}`);
+    }
+  }
+  for (const g of r.pending_groups || []) console.log(`pending\t${g.group_id}\t${g.display_status}\t${g.status_label || ''}\t${g.title}`);
+  for (const a of r.attention || []) console.log(`item\t${a.kind}\t${a.title}${a.detail ? `\t${a.detail}` : ''}`);
+  for (const s of r.sections || []) {
+    console.log(`section\t${s.kind}\t${s.title}`);
+    for (const it of s.items || []) console.log(`  item\t${it.title}${it.detail ? `\t${it.detail}` : ''}`);
+  }
+  return 0;
+}
+
+async function reportHistory(c, rest, flags) {
+  const limit = textFlag(flags, 'limit', 'report history');
+  if (limit !== undefined && (!/^\d+$/.test(limit) || Number(limit) < 1)) fail('report history: --limit must be a positive integer', 2);
+  const data = await c.get('/reports', { query: { limit } });
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const rows = data.reports || [];
+  if (!rows.length) { console.log('(no reports yet)'); return 0; }
+  for (const r of rows) console.log(`${r.report_date}\t${r.headline || ''}\t${r.generated_at || '-'}`);
+  return 0;
+}
+
+async function reportPublish(c, rest, flags) {
+  const usage = 'usage: orbit report publish --summary "<summary>" [--sections file.json|-] [--date YYYY-MM-DD] [--headline "<headline>"] [--attention-notes <json>] [--json -|<body.json>] [--json]';
+  const body = jsonInputFlag(flags, { what: 'report publish', expect: 'object' }) || {};
+  const summaryFlag = textFlag(flags, 'summary', 'report publish');
+  if (summaryFlag !== undefined) body.summary = summaryFlag;
+  if (typeof body.summary !== 'string' || !body.summary.trim()) {
+    fail(`${usage}\nreport publish: --summary "<one or two sentences>" is required`, 2);
+  }
+  if (flags.sections !== undefined) {
+    if (typeof flags.sections !== 'string' || !flags.sections.trim()) fail('report publish: --sections needs a path (or - for stdin)', 2);
+    const sections = readJsonSource(flags.sections.trim(), 'report publish: --sections');
+    if (!Array.isArray(sections)) fail('report publish: --sections must be a JSON array of {kind, title, items:[{title, detail?, href?}]}', 2);
+    body.sections = sections;
+  }
+  if (body.sections !== undefined && !Array.isArray(body.sections)) fail('report publish: sections must be a JSON array', 2);
+  const dateFlag = textFlag(flags, 'date', 'report publish');
+  if (dateFlag !== undefined) body.report_date = dateFlag;
+  if (body.report_date === undefined || body.report_date === null || body.report_date === '') body.report_date = await workspaceReportDate(c);
+  if (!isDateOnly(body.report_date)) fail('report publish: report_date must be a valid YYYY-MM-DD date (--date)', 2);
+  const headlineFlag = textFlag(flags, 'headline', 'report publish');
+  if (headlineFlag !== undefined) body.headline = headlineFlag;
+  if (flags['attention-notes'] !== undefined) {
+    const notes = optionalJson(flags['attention-notes'], 'attention-notes');
+    if (!Array.isArray(notes)) fail('report publish: --attention-notes must be a JSON array of {title, detail?}', 2);
+    body.attention_notes = notes;
+  }
+  const data = await c.post('/reports', body);
+  if (flags.json) { console.log(JSON.stringify(data, null, 2)); return 0; }
+  const r = data.report || {};
+  console.log(`report\t${r.report_date}\t${r.headline}\tfinalized${r.finalized_at ? `=${r.finalized_at}` : ''}\tglance=${(r.glance || []).length}\tgroups=${(r.groups || []).length}`);
+  for (const w of data.warnings || []) console.log(`warning\t${w.code}\t${w.detail || ''}`);
+  return 0;
+}
+
+async function runReports(c, cmd, rest, flags) {
+  if (!cmd) fail(REPORT_USAGE, 2);
+  const table = { show: reportShow, history: reportHistory, publish: reportPublish };
+  const handler = table[cmd];
+  if (!handler) fail(`unknown report command: ${cmd}\n${REPORT_USAGE}`, 2);
+  try {
+    return await handler(c, rest, flags);
+  } catch (e) {
+    metricsError(e, flags);
+  }
+}
+
 async function main() {
   const { _, flags, unknown } = parse(process.argv.slice(2));
   // Help is resolved before config loading, client construction, payload building, or any
   // network call. `--help`/`-h` anywhere in the invocation is a pure read.
   if (flags.help) { printHelp(); return 0; }
+  // `orbit --version` prints one machine-readable line (`orbit 0.2.0`) and needs no config,
+  // token or network: it is the check the setup instruction and the bridge's M-11 readiness
+  // handshake rely on. `--json` turns it into a structured capability record.
+  if (flags.version !== undefined) {
+    if (flags.version !== true) fail('usage: orbit --version [--json]', 2);
+    return printVersion(flags);
+  }
   if (unknown.length) fail(`unknown option ${unknown[0]} (see: orbit --help)`, 2);
   const [rawGroup, cmd, ...rest] = _;
   const group = rawGroup === 'article' ? 'dispatch' : rawGroup;
 
   if (!group || group === 'help') { printHelp(); return 0; }
+  if (group === 'version') return printVersion(flags);
 
   const cfg = loadConfig();
 
@@ -1510,6 +2152,9 @@ async function main() {
       filesError(e, flags);
     }
   }
+
+  if (group === 'metrics') return runMetrics(c, cmd, rest, flags);
+  if (group === 'report') return runReports(c, cmd, rest, flags);
 
   if (group === 'resolve') {
     const usage = 'usage: orbit resolve <id>  (any copied Orbit id: object uuid, fld_…, file_…, work_… , inbox item, artifact slug)';
